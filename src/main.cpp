@@ -8,6 +8,7 @@
 #include "dt_plume.h"
 #include "dt_prepare.h"
 #include "dt_shader_dump.h"
+#include "dt_touch_controls.h"
 
 #include "update/self_update.h"
 
@@ -52,6 +53,10 @@
 #include <map>
 #include <set>
 #include <vector>
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <optional>
 #include <string>
 #include <string_view>
@@ -793,7 +798,27 @@ protected:
         // that folder: daytona.ini, cache/, logs/, the saves (saves/) and the
         // game (game/). Explicit --game_data_root, --user_data_root and
         // --log_file still win. Without it, nothing here changes.
-        const std::filesystem::path data_root = rex::to_path(REXCVAR_GET(data_root));
+        std::filesystem::path data_root = rex::to_path(REXCVAR_GET(data_root));
+#if TARGET_OS_IPHONE
+        // iOS: the app bundle is read-only, so everything the game writes goes
+        // to the app's Documents folder (visible in the Files app). The game
+        // itself is read from Documents/game when the player has put it there,
+        // else from the assets/ folder bundled into the app.
+        bool ios_default_root = false;
+        if (data_root.empty()) {
+            if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+                data_root = std::filesystem::path(home) / "Documents";
+                ios_default_root = true;
+                std::error_code ec;
+                std::filesystem::create_directories(data_root, ec);
+                // First launch: start from the bundled daytona.ini.
+                if (!std::filesystem::exists(data_root / "daytona.ini", ec) &&
+                    std::filesystem::exists(exe_dir / "daytona.ini", ec)) {
+                    std::filesystem::copy_file(exe_dir / "daytona.ini", data_root / "daytona.ini", ec);
+                }
+            }
+        }
+#endif
         const std::filesystem::path base_dir = data_root.empty() ? exe_dir : data_root;
         if (!data_root.empty()) {
             std::error_code ec;
@@ -829,6 +854,13 @@ protected:
         // non-empty) still takes precedence.
         if (paths.game_data_root.empty()) {
             paths.game_data_root = data_root.empty() ? exe_dir / "assets" : data_root / "game";
+#if TARGET_OS_IPHONE
+            std::error_code ec;
+            if (ios_default_root &&
+                !std::filesystem::exists(paths.game_data_root / "default.xex", ec)) {
+                paths.game_data_root = exe_dir / "assets";
+            }
+#endif
         }
     }
 
@@ -1086,6 +1118,13 @@ protected:
             // counts requests; parity decides open vs close, so a double-press
             // between two presents nets out instead of desyncing.
             dt_plume::SetOverlayPreDraw([this] {
+#if TARGET_OS_IPHONE
+                // On-screen controls: a permanent dialog, created here on the
+                // render thread like the settings dialog below.
+                if (touch_overlay_ == nullptr) {
+                    touch_overlay_ = dt_touch::CreateOverlay(overlay_imgui_.get());
+                }
+#endif
                 // SDK bug workaround: SettingsDialog applies overlay_scale via
                 // SetWindowFontScale on its OUTER window only -- the BeginChild
                 // panes (category tree, settings list) never get it, so their
@@ -1117,6 +1156,10 @@ protected:
                         [path = overlay_config_path_] { SaveDaytonaIni(path); });
                 }
             });
+#if TARGET_OS_IPHONE
+            // A phone has no keyboard: a virtual gamepad driven by touches.
+            dt_touch::Init();
+#endif
             rex::ui::RegisterBind("bind_settings", "F4", "Toggle settings overlay",
                                   [this] { overlay_toggle_requests_.fetch_add(1); });
             // DT_OVERLAY_OPEN=1: open the settings dialog at boot. Unattended
@@ -1263,6 +1306,8 @@ private:
     std::unique_ptr<rex::ui::ImmediateDrawer> overlay_immediate_;
     std::unique_ptr<rex::ui::ImGuiDrawer> overlay_imgui_;
     std::unique_ptr<rex::ui::SettingsDialog> overlay_settings_;
+    // iOS on-screen controls; declared after the drawer so it is destroyed first.
+    std::unique_ptr<rex::ui::ImGuiDialog> touch_overlay_;
     std::atomic<int> overlay_toggle_requests_{0};
     std::filesystem::path overlay_config_path_;
     std::unique_ptr<DaytonaDebugDialog> debug_dialog_;

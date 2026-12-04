@@ -70,6 +70,7 @@
 // objc_msgSend, for reading and stamping the CAMetalLayer's drawableSize from
 // this C++ TU -- see DtSyncLayerDrawableSize.
 #include <objc/message.h>
+#include <TargetConditionals.h>
 #endif
 
 namespace plume {
@@ -2021,6 +2022,98 @@ void ApplyEndianSwap(uint8_t* p, size_t bytes, uint32_t endianness) {
     }
 }
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// iOS / iPadOS: Metal on the Simulator and on most iPhones has no BC1/2/3
+// sampling, and MoltenVK aborts in vkCreateImage when asked for one. So on iOS
+// the DXT path below still assembles the compressed blocks exactly as it does
+// everywhere else, and this then expands them to RGBA8 for upload. XBLA-sized
+// textures make the 4-8x memory cost irrelevant.
+namespace {
+inline void Bc565(uint16_t c, uint8_t out[4]) {
+    out[0] = uint8_t(((c >> 11) & 31) * 255 / 31);
+    out[1] = uint8_t(((c >> 5) & 63) * 255 / 63);
+    out[2] = uint8_t((c & 31) * 255 / 31);
+    out[3] = 255;
+}
+// One 8-byte colour block -> 16 RGBA texels. `four_colour` forces the
+// four-colour palette (BC2/BC3 colour blocks never use the 1-bit-alpha mode).
+void DecodeBcColour(const uint8_t* b, bool four_colour, uint8_t texels[16][4]) {
+    const uint16_t c0 = uint16_t(b[0] | (b[1] << 8));
+    const uint16_t c1 = uint16_t(b[2] | (b[3] << 8));
+    uint8_t pal[4][4];
+    Bc565(c0, pal[0]);
+    Bc565(c1, pal[1]);
+    if (four_colour || c0 > c1) {
+        for (int k = 0; k < 3; ++k) {
+            pal[2][k] = uint8_t((2 * pal[0][k] + pal[1][k]) / 3);
+            pal[3][k] = uint8_t((pal[0][k] + 2 * pal[1][k]) / 3);
+        }
+        pal[2][3] = pal[3][3] = 255;
+    } else {
+        for (int k = 0; k < 3; ++k) pal[2][k] = uint8_t((pal[0][k] + pal[1][k]) / 2);
+        pal[2][3] = 255;
+        pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;
+    }
+    const uint32_t idx = uint32_t(b[4]) | (uint32_t(b[5]) << 8) | (uint32_t(b[6]) << 16) |
+                         (uint32_t(b[7]) << 24);
+    for (int i = 0; i < 16; ++i) std::memcpy(texels[i], pal[(idx >> (2 * i)) & 3], 4);
+}
+
+// Replace `out` (BC1/BC2/BC3 blocks, rows x row_bytes) with RGBA8 texels.
+void ExpandBcToRgba8(TextureUpload& out, uint32_t width, uint32_t height) {
+    const bool bc1 = out.format == plume::RenderFormat::BC1_UNORM;
+    const bool bc2 = out.format == plume::RenderFormat::BC2_UNORM;
+    const uint32_t block_bytes = bc1 ? 8u : 16u;
+    const uint32_t blocks_x = out.row_bytes / block_bytes;
+    std::vector<uint8_t> rgba(size_t(width) * height * 4, 0);
+    uint8_t texels[16][4];
+    for (uint32_t by = 0; by < out.rows; ++by) {
+        for (uint32_t bx = 0; bx < blocks_x; ++bx) {
+            const uint8_t* b = out.data.data() + size_t(by) * out.row_bytes + size_t(bx) * block_bytes;
+            if (bc1) {
+                DecodeBcColour(b, false, texels);
+            } else {
+                DecodeBcColour(b + 8, true, texels);
+                if (bc2) {
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t a4 = (b[i / 2] >> ((i & 1) * 4)) & 15;
+                        texels[i][3] = uint8_t(a4 * 17);
+                    }
+                } else {
+                    const uint8_t a0 = b[0], a1 = b[1];
+                    uint8_t ap[8] = {a0, a1};
+                    if (a0 > a1) {
+                        for (int k = 1; k < 7; ++k) ap[k + 1] = uint8_t(((7 - k) * a0 + k * a1) / 7);
+                    } else {
+                        for (int k = 1; k < 5; ++k) ap[k + 1] = uint8_t(((5 - k) * a0 + k * a1) / 5);
+                        ap[6] = 0;
+                        ap[7] = 255;
+                    }
+                    uint64_t bits = 0;
+                    for (int k = 0; k < 6; ++k) bits |= uint64_t(b[2 + k]) << (8 * k);
+                    for (int i = 0; i < 16; ++i) texels[i][3] = ap[(bits >> (3 * i)) & 7];
+                }
+            }
+            for (uint32_t ty = 0; ty < 4; ++ty) {
+                const uint32_t y = by * 4 + ty;
+                if (y >= height) break;
+                for (uint32_t tx = 0; tx < 4; ++tx) {
+                    const uint32_t x = bx * 4 + tx;
+                    if (x >= width) break;
+                    std::memcpy(&rgba[(size_t(y) * width + x) * 4], texels[ty * 4 + tx], 4);
+                }
+            }
+        }
+    }
+    out.data = std::move(rgba);
+    out.format = plume::RenderFormat::R8G8B8A8_UNORM;
+    out.block = 1;
+    out.row_bytes = width * 4;
+    out.rows = height;
+}
+}  // namespace
+#endif
+
 // Read one texture out of guest memory into something uploadable.
 //
 // The DXT formats are passed through COMPRESSED rather than decoded: D3D12 and
@@ -2077,6 +2170,9 @@ bool ReadTexture(const DecodedTexture& t, const uint8_t* base, TextureUpload& ou
             }
         }
         ApplyEndianSwap(out.data.data(), out.data.size(), t.endianness);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        ExpandBcToRgba8(out, t.width, t.height);
+#endif
         return true;
     }
 
@@ -2434,6 +2530,21 @@ bool g_capture_resolve = false;
 std::vector<uint8_t> g_resolve_pixels;
 uint32_t g_frame_index = 0;
 uint32_t g_frame_draws = 0;
+// Did this frame bind a k_8_8 texture? That format is the 3D scene's colour
+// index (see ReadTexture), which the 2D menus never use -- so it tells the
+// touch controls a race (or the attract race) is on screen.
+// Daytona's Model 2-era 2D screens (mission select, results) draw k_8_8 too,
+// a handful of binds a frame; the 3D scene binds far more.
+constexpr uint32_t kScene3DMinBinds = 1;
+uint32_t g_frame_scene3d = 0;                // k_8_8 binds this frame
+std::atomic<uint32_t> g_scene3d_frame{0};   // last g_frame_index that had enough
+// Diagnostics: the non-k_8_8 textures bound since the last TakeBound2D.
+std::mutex g_bound2d_mutex;
+std::set<uint64_t> g_bound2d;
+const bool g_bound2d_trace = std::getenv("DT_TOUCH_TRACE") != nullptr;
+// Last frames (g_frame_index + 1) that bound the race HUD / the attract sheet.
+std::atomic<uint32_t> g_race_hud_frame{0}, g_attract_frame{0};
+std::atomic<uint32_t> g_scene3d_binds{0};   // most k_8_8 binds in a frame, last 30 frames
 uint32_t g_frame_skipped = 0;
 std::vector<std::unique_ptr<plume::RenderBuffer>> g_frame_buffers;
 std::vector<std::unique_ptr<plume::RenderBuffer>> g_frame_buffers_alt;   // in-flight, see g_ring
@@ -2966,6 +3077,23 @@ uint32_t EnsureTexture(uint32_t sampler, const uint8_t* base, DecodedTexture& t)
     t = ReadTextureFetchConstant(sampler, base);
     if (g_control_texture_only) return 0;   // every slot is the checker
     if (!t.valid) return UINT32_MAX;
+    if (t.format == 10u) ++g_frame_scene3d;   // k_8_8: the 3D scene
+    // What the touch controls look for (see PlayerRaceOnScreen): the race HUD's
+    // sheets, and the attract loop's blinking PRESS START BUTTON sheet. Matched
+    // by size and format (fixed assets) rather than address.
+    if (t.format == 20u) {   // DXT4_5
+        if ((t.width == 1832 && t.height == 2020) || (t.width == 720 && t.height == 1784) ||
+            (t.width == 44 && t.height == 976)) {
+            g_race_hud_frame.store(g_frame_index + 1u, std::memory_order_relaxed);
+        } else if (t.width == 768 && t.height == 768) {
+            g_attract_frame.store(g_frame_index + 1u, std::memory_order_relaxed);
+        }
+    }
+    if (t.format != 10u && g_bound2d_trace) {
+        std::lock_guard<std::mutex> lock(g_bound2d_mutex);
+        g_bound2d.insert((uint64_t(t.base_address) << 32) | (uint64_t(t.width) << 20) |
+                         (uint64_t(t.height) << 8) | t.format);
+    }
     const uint64_t key = TextureCacheKey(t);
 
     // Is this a surface we resolved into, whose pixels the mirror still holds?
@@ -3413,8 +3541,14 @@ bool EnsureWindow() {
         [](void* p) {
             auto* w = static_cast<MainThreadWork*>(p);
             SDL_PropertiesID props = SDL_GetWindowProperties(w->sdl_window);
+#if TARGET_OS_IPHONE
+            // iOS: plume's Apple glue takes a UIWindow* in the same slot.
+            w->nswindow =
+                SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
+#else
             w->nswindow =
                 SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+#endif
             // Creates the metal view on first call; the layer lives as long as
             // the view, and the view as long as the window.
             static SDL_MetalView view = nullptr;
@@ -3857,7 +3991,18 @@ bool TrySwapchain(const char* reason) {
 
     // maxFrameLatency must be at least 1: the swapchain is created with the
     // waitable-object flag and SetMaximumFrameLatency(0) is invalid.
-    plume::RenderSwapChainDesc sc(g_window, kRenderTargetFormat, 2, false, 2);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // THREE drawables on iOS, not two. Core Animation keeps a presented
+    // drawable for about two display refreshes, so with two the acquire for
+    // the next frame waited out a whole extra refresh: the guest's main thread
+    // sat in acquireTexture inside its own Swap, and the game ran at exactly
+    // 30 fps (half speed) on an iPhone while the Simulator, which composites
+    // differently, held 60.
+    constexpr uint32_t kSwapTextures = 3;
+#else
+    constexpr uint32_t kSwapTextures = 2;
+#endif
+    plume::RenderSwapChainDesc sc(g_window, kRenderTargetFormat, kSwapTextures, false, 2);
     auto chain = g_queue->createSwapChain(sc);
     // A Vulkan swapchain is BORN empty: plume's ctor only creates the surface,
     // and the VkSwapchainKHR (and the width/height isEmpty() checks) appear on
@@ -3896,8 +4041,9 @@ bool TrySwapchain(const char* reason) {
     // anything, and why going fullscreen froze the picture. The blit scales.
     g_swapchain->setVsyncEnabled(false);
     RebuildSwapchainTargets();
-    REXLOG_WARN("plume: swapchain ready ({}) -- {}x{} for a {}x{} frame, 2 buffers, vsync off",
-                reason, g_swapchain->getWidth(), g_swapchain->getHeight(), kFrameW, kFrameH);
+    REXLOG_WARN("plume: swapchain ready ({}) -- {}x{} for a {}x{} frame, {} buffers, vsync off",
+                reason, g_swapchain->getWidth(), g_swapchain->getHeight(), kFrameW, kFrameH,
+                g_swapchain->getTextureCount());
     return true;
 }
 
@@ -4919,6 +5065,19 @@ void EndFrame(bool present) {
         g_imgui_drawer->Draw(warm);
     }
     ++g_frame_index;
+    {   // the most k_8_8 binds in any frame of the last 30 (frames alternate)
+        static uint32_t window_max = 0, window_frames = 0;
+        window_max = std::max(window_max, g_frame_scene3d);
+        if (++window_frames >= 30) {
+            g_scene3d_binds.store(window_max, std::memory_order_relaxed);
+            window_max = 0;
+            window_frames = 0;
+        }
+    }
+    if (g_frame_scene3d >= kScene3DMinBinds) {
+        g_scene3d_frame.store(g_frame_index, std::memory_order_relaxed);
+    }
+    g_frame_scene3d = 0;
     // The mesh dump's file covers exactly the draws of the frame that just
     // closed, so it closes with the frame -- and the BMP it asked for is
     // written from this same EndFrame's readback, below.
@@ -6739,6 +6898,42 @@ std::unique_ptr<rex::ui::ImmediateDrawer> CreateImmediateDrawer() {
 void SetOverlayPreDraw(std::function<void()> fn) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_imgui_predraw = std::move(fn);
+}
+
+uint32_t Scene3DBinds() { return g_scene3d_binds.load(std::memory_order_relaxed); }
+
+std::string TakeBound2D() {
+    std::set<uint64_t> got;
+    {
+        std::lock_guard<std::mutex> lock(g_bound2d_mutex);
+        got.swap(g_bound2d);
+    }
+    std::string out;
+    for (uint64_t k : got) {
+        out += fmt::format(" {:08X}:{}x{}f{}", uint32_t(k >> 32), uint32_t((k >> 20) & 0xFFF),
+                           uint32_t((k >> 8) & 0xFFF), uint32_t(k & 0xFF));
+    }
+    return out;
+}
+
+bool SceneIs3D();
+
+bool PlayerRaceOnScreen() {
+    const uint32_t now = g_frame_index + 1u;
+    const uint32_t hud = g_race_hud_frame.load(std::memory_order_relaxed);
+    const uint32_t attract = g_attract_frame.load(std::memory_order_relaxed);
+    // The HUD within the last second; PRESS START blinks, so the attract sheet
+    // counts for three.
+    const bool hud_on = hud != 0 && now - hud < 60u;
+    const bool attract_on = attract != 0 && now - attract < 180u;
+    return hud_on && !attract_on && SceneIs3D();
+}
+
+bool SceneIs3D() {
+    const uint32_t last = g_scene3d_frame.load(std::memory_order_relaxed);
+    // A few frames of grace: a fade or a loading frame between two 3D frames
+    // must not flip the layout.
+    return last != 0 && g_frame_index - last < 20u;
 }
 
 void Shutdown() {

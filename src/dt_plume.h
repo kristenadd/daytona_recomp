@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -127,6 +129,23 @@ std::unique_ptr<rex::ui::ImmediateDrawer> CreateImmediateDrawer();
 // settings dialog): AddDialog/RemoveDialog from the key callback's UI thread
 // would race the Draw that iterates it.
 void SetOverlayPreDraw(std::function<void()> fn);
+
+// True while the guest is drawing its 3D scene (a race, or the attract race):
+// frames that bind the k_8_8 colour-index textures. The touch controls use it
+// to pick the race layout over the menu layout. Render thread.
+bool SceneIs3D();
+// The most k_8_8 binds in one frame over the last 30 frames.
+uint32_t Scene3DBinds();
+// Diagnostics (DT_TOUCH_TRACE): the 2D (non-k_8_8) textures bound since the
+// last call, as " BASE:WxHfFMT" items.
+std::string TakeBound2D();
+
+// True while a race the PLAYER is driving is on screen: the 3D scene with the
+// race HUD drawn, and not the attract loop (whose blinking PRESS START BUTTON
+// sheet the HUD-less attract race binds). Mission select and results draw 3D
+// cars without the HUD. Render thread. Found by diffing the textures bound in
+// each (touch.log under DT_TOUCH_TRACE).
+bool PlayerRaceOnScreen();
 
 void BuildPipelines(const char* reason);
 

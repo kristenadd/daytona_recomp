@@ -10,6 +10,7 @@ live in the [README](README.md); version history is in [CHANGELOG.md](CHANGELOG.
 | Windows (x64) | `build.ps1` (one shot: tools, SDK CLI, extract, regen, build), or by hand the `win-amd64-release` preset (clang++ GNU driver, MSVC ABI) → `out/build/win-amd64-release` | ✅ v1.1.10 (SDK v0.9.2 + 5 changes, D3D12) |
 | Steam Deck / Linux (x64) | `linux-amd64-release` preset (any x64 Linux, WSL included) | ✅ v1.1.10 (Vulkan; built on Ubuntu 26.04 under WSL, so it needs glibc 2.43 or newer; booted on a Steam Deck in desktop mode) |
 | macOS (arm64) | `mac-arm64-release` preset on an Apple Silicon Mac, bundled by `mac-build/build_app.sh` | ✅ v1.1.10 (Vulkan over MoltenVK) |
+| iOS / iPadOS (arm64) | `ios-sim-arm64-release` / `ios-arm64-release` presets on an Apple Silicon Mac, bundled by `ios-build/build_ios_app.sh` | 🧪 Simulator verified (boot, menus, attract, races, touch controls); device build not yet run on hardware. See [ios-build/README.md](ios-build/README.md) |
 
 The `win-amd64-*` presets name `clang`/`clang++` with `-march=x86-64-v3` and
 target `x86_64-pc-windows-msvc`, so configure from a VS developer shell (MSVC
@@ -58,6 +59,16 @@ and run from a build directory; `mac-build/build_app.sh` bundles a copy into the
 `.app` (with an ICD manifest under `Contents/Resources/vulkan/icd.d/`) so the
 shipped bundle needs no Homebrew. `build_app.sh` reads the pinned SDK's
 `out/mac-arm64` tree, never `REXSDK_DIR`.
+
+**Fresh clone on a Mac:** build the codegen CLI with the SDK's own preset
+(`cmake --preset mac-arm64 -S thirdparty/rexglue-sdk -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++`,
+then `cmake --build thirdparty/rexglue-sdk/out/build/mac-arm64 --config Release --target rexglue`);
+`scripts/regen.sh` finds it under `out/mac-arm64/Release/` and also writes
+`generated/rexglue.cmake`, which this SDK only emits when migrating an older
+manifest. Then `cmake --preset mac-arm64-release` and
+`cmake --build out/build/mac-arm64-release --target daytona rexgpu-plume rexgpu-xenos`;
+`mac-build/build_app.sh` takes `BUILD`, `SDK`, `ASSETS_SRC`, `APP` and
+`ICON_SRC` overrides for a checkout outside `~/Desktop/projects`.
 
 ## Build & stage
 

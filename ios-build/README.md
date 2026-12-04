@@ -1,0 +1,101 @@
+# Daytona USA — iPhone / iPad
+
+The same recompiled game and native renderer as the Mac build, on iOS 26+ and
+iPadOS 26+ (arm64): Vulkan over MoltenVK, SDL3's UIKit backend, and on-screen
+touch controls. Like every bundle of this port, it is for people who own the
+game; you supply the XBLA package.
+
+## What you need
+
+- An Apple Silicon Mac with Xcode (iOS SDK) and the Mac build's tools
+  (Homebrew LLVM, CMake, Ninja — see [PORTS.md](../PORTS.md)).
+- **MoltenVK for iOS**, as `MoltenVK.framework` for `iphoneos` and
+  `iphonesimulator`, in `../deps/moltenvk-ios/<platform>/` beside this
+  repository (or point `MOLTENVK_IOS` at it). Homebrew's MoltenVK is macOS-only;
+  build MoltenVK's `ios` and `iossim` targets from
+  [KhronosGroup/MoltenVK](https://github.com/KhronosGroup/MoltenVK) (1.4.2 is the
+  version tested), or take the frameworks from a Vulkan SDK.
+- The game extracted into `extracted/` (`python3 scripts/extract_game.py`) and
+  codegen run (`scripts/regen.sh`), exactly as for the Mac build.
+
+## Build
+
+```sh
+cmake --preset ios-sim-arm64-release                  # Simulator
+cmake --build out/build/ios-sim-arm64-release --target daytona rexgpu-plume
+ios-build/build_ios_app.sh sim                        # -> out/ios-sim/Daytona.app
+
+cmake --preset ios-arm64-release                      # iPhone / iPad
+cmake --build out/build/ios-arm64-release --target daytona rexgpu-plume
+PROFILE=~/path/to/Daytona.mobileprovision ios-build/build_ios_app.sh device
+                                                      # -> out/ios-device/Daytona.app
+```
+
+Install on the Simulator with `xcrun simctl install booted out/ios-sim/Daytona.app`,
+on a device with `xcrun devicectl device install app --device <id> out/ios-device/Daytona.app`.
+
+The SDK writes its iOS libraries to `thirdparty/rexglue-sdk/out/iossim-arm64` /
+`out/ios-arm64`, never the Mac's `out/mac-arm64`.
+
+### Device signing
+
+`build_ios_app.sh device` signs with your first "Apple Development" identity
+(or `SIGN_IDENTITY`) and embeds `PROFILE`. The guest memory is one 4.5 GB
+virtual reservation, more than an iOS app may map by default, so the app is
+signed with [`daytona.entitlements`](daytona.entitlements):
+`com.apple.developer.kernel.extended-virtual-addressing` and
+`increased-memory-limit`. The provisioning profile has to grant both (enable
+"Extended Virtual Address Space" and "Increased Memory Limit" for the App ID
+in the developer portal). Set `BUNDLE_ID` to your own App ID.
+
+## Game data and saves
+
+The app bundle is read-only, so everything the game writes —
+`daytona.ini`, `cache/`, `logs/`, saves — goes to the app's **Documents**
+folder, which shows in the Files app (On My iPhone ▸ Daytona USA) and in
+Finder when the device is connected. The game is read from `Documents/game/`
+if you copy the extracted game there, otherwise from the `assets/` bundled
+into the app (`build_ios_app.sh` bundles `extracted/`; `SKIP_ASSETS=1` leaves
+it out for a smaller app).
+
+## Touch controls
+
+Shown while no game controller is connected (Xbox, PlayStation, Switch Pro and
+MFi controllers work and hide them). Modelled on the OutRun 2006 port's touch
+controls, with the Xbox layout:
+
+- **In a race** — steering arrows (left), brake and gas pedals (right; both at
+  once for a drift), gear down / up (LB / RB) above the brake, change view
+  (steps through the four D-pad cameras, V.R.1–4) and pause (START). Opaque at
+  the start of a race, then translucent. A race is detected from what the
+  renderer draws: the race HUD is on screen and the attract loop's blinking
+  PRESS START BUTTON is not.
+- **Everywhere else** — attract mode, menus, Mission Select, the pause menu: a
+  joystick works as the D-pad (held: repeats), the face buttons sit in a
+  diamond (Y top, B right, X left, A bottom) with a small START above it; a
+  swipe elsewhere is a D-pad press and a tap is A.
+
+On an iPhone the Taptic Engine plays the game's rumble while you play by touch,
+and ticks when a control is pressed.
+
+- `DT_IOS_TOUCH=0` turns the controls off; `DT_IOS_TOUCH=2` shows them even with
+  a controller connected. The Simulator always reports one (it forwards the
+  Mac's), so test there with
+  `SIMCTL_CHILD_DT_IOS_TOUCH=2 xcrun simctl launch booted com.springah.daytona`.
+- Touch diagnostics are always written to `Library/Caches/touch.log` in the
+  app's container; `DT_TOUCH_TRACE=1` adds them to stderr along with the
+  textures each screen binds (how the race / attract markers were found).
+- No screen edge defers the system gestures: the OutRun port found that iOS
+  could otherwise hold every later touch and freeze the controls.
+
+## Port notes
+
+- DXT / BC textures are decoded to RGBA8 on upload: Metal on the Simulator and
+  on most iPhones cannot sample BC1–3, and MoltenVK aborts creating one.
+- The swapchain has three drawables on iOS (two elsewhere). Core Animation
+  holds a presented drawable for about two refreshes, so with two the game
+  waited an extra refresh per frame for one and ran at 30 fps, half speed, on
+  an iPhone. The Simulator composites differently and never showed it.
+- The SDK's GPU plugin loader still `dlopen`s `librexgpu-plume.so` beside the
+  executable, which iOS allows for a signed library inside the bundle.
+- The settings overlay (F4 / Start+Select) draws, but has no touch input.

@@ -25,6 +25,8 @@ if [ -z "${REXGLUE:-}" ]; then
     thirdparty/rexglue-sdk/out/win-amd64/Release/rexglue.exe \
     thirdparty/rexglue-sdk/out/linux-amd64/rexglue \
     thirdparty/rexglue-sdk/out/linux-amd64/Release/rexglue \
+    thirdparty/rexglue-sdk/out/mac-arm64/rexglue \
+    thirdparty/rexglue-sdk/out/mac-arm64/Release/rexglue \
     ../rexglue-sdk/out/win-amd64/rexglue.exe \
     ../rexglue-sdk/out/win-amd64/Release/rexglue.exe \
     ../rexglue-sdk/out/linux-amd64/rexglue \
@@ -42,4 +44,19 @@ echo "[regen] using $REXGLUE"
 
 echo "[regen] codegen daytona (single module)"
 "$REXGLUE" codegen daytona_manifest.toml
+# This SDK writes generated/rexglue.cmake only while migrating a manifest from
+# an older SDK version, so on a fresh clone (manifest already at 0.9.2) it never
+# appears and CMake stops. Render it from the SDK's own template when missing --
+# the same substitutions the SDK makes (migration_scan.cpp RenderRexglueCmake).
+if [ ! -f generated/rexglue.cmake ]; then
+  sdk_version="$(sed -n 's/^sdk_version *= *"\(.*\)"/\1/p' daytona_manifest.toml)"
+  out_dir="$(sed -n 's/^out_directory_path *= *"\(.*\)"/\1/p' daytona_manifest.toml)"
+  name="$(sed -n 's/^name *= *"\(.*\)"/\1/p' daytona_manifest.toml | head -1)"
+  sed -e 's/{{ cmake_var("\([A-Za-z_]*\)") }}/${\1}/g' \
+      -e "s|{{ sdk_version }}|${sdk_version}|g" \
+      -e "s|{{ entrypoint_out_dir }}|${out_dir}|g" \
+      -e "s|{{ names.snake_case }}|${name}|g" \
+      thirdparty/rexglue-sdk/resources/templates/init/rexglue_cmake.inja > generated/rexglue.cmake
+  echo "[regen] wrote generated/rexglue.cmake from the SDK template"
+fi
 echo "[regen] done -> generated/"

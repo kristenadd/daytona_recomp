@@ -219,6 +219,7 @@ scripts/extract_game.py STFS package extractor (extract_game.bat wraps it on Win
 scripts/gen_third_party_notices.sh  regenerates THIRD-PARTY-NOTICES.txt from the submodules
 dist/                   files that ship in a bundle: RUN.release.txt, run.sh (Deck launcher)
 mac-build/build_app.sh  assembles Daytona.app from the mac-arm64 build
+ios-build/              build_ios_app.sh assembles Daytona.app for iPhone / iPad / Simulator
 generated/              codegen output (gitignored, regenerate via regen.sh)
 thirdparty/rexglue-sdk  ReXGlue SDK submodule, pinned at a recorded commit of the fork
 thirdparty/plume        plume rendering abstraction submodule
@@ -236,6 +237,7 @@ thirdparty/smol-v       SPIR-V compression (Vulkan path)
 | Linux / Steam Deck build (native Vulkan, no Proton) | **Done** (beta) |
 | macOS build (arm64, Vulkan via MoltenVK) | **Done** (beta; see `mac-build/build_app.sh`) |
 | Keyboard control mapping | Basic (WASD + Return/Space/Shift) |
+| iOS / iPadOS build (arm64, Vulkan via MoltenVK, touch controls) | **Beta** -- runs in the Simulator; see [ios-build/README.md](ios-build/README.md) |
 | Android port | Maybe |
 
 ## Credits

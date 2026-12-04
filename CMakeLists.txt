@@ -128,6 +128,14 @@ set(DAYTONA_SOURCES
     src/dt_shader_patchtest.cpp
 )
 
+# iPhone / iPad: on-screen touch controls (a virtual SDL gamepad) and their
+# Taptic Engine haptics. See src/dt_touch_controls.h.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    enable_language(OBJCXX)
+    list(APPEND DAYTONA_SOURCES src/dt_touch_controls.cpp src/dt_touch_haptics.mm)
+    set_source_files_properties(src/dt_touch_haptics.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
+
 # plume (renderbag) -- the RHI the native renderer targets, replacing rexglue's
 # Xenos GPU emulation. Vendored as a submodule with its own contrib deps (volk,
 # Vulkan-Headers, VulkanMemoryAllocator, D3D12MemoryAllocator), so this does not
@@ -220,6 +228,9 @@ target_link_libraries(daytona PRIVATE plume smolv)
 target_include_directories(daytona PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 if(WIN32)
     target_link_libraries(daytona PRIVATE winhttp bcrypt shell32)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    target_link_libraries(daytona PRIVATE "-framework CoreHaptics" "-framework UIKit")
 endif()
 
 # X11, for plume's Vulkan backend.

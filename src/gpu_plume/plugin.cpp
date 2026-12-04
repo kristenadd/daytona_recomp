@@ -236,6 +236,11 @@ class PlumeGraphicsSystem final : public rex::system::IGraphicsSystem {
       }
       ++wptr_writes_;
       write_ptr_.store(value);
+      // Take the mutex (empty critical section) before notifying: the drain
+      // checks for work and parks under it, so a kick can no longer land in
+      // the gap between its check and its wait and be lost to the 1 ms
+      // timeout.
+      { std::lock_guard<std::mutex> lk(wake_mutex_); }
       // Wake the drain NOW. Its idle path slept 1ms between polls, and that
       // millisecond multiplied: every kick->drain->writeback round-trip in a
       // frame paid it, and boot ran at ~5fps with the main thread busy-spinning
@@ -268,7 +273,10 @@ class PlumeGraphicsSystem final : public rex::system::IGraphicsSystem {
         // Parked until a kick (WPTR write) wakes us; the timeout is only a
         // safety net against a missed notify, not the service latency.
         std::unique_lock<std::mutex> lk(wake_mutex_);
-        wake_cv_.wait_for(lk, std::chrono::milliseconds(1));
+        wake_cv_.wait_for(lk, std::chrono::milliseconds(1), [&] {
+          const uint32_t w = write_ptr_.load();
+          return !workers_running_ || (w != kWritePointerUnset && w != read_ptr_);
+        });
         continue;
       }
       rex::memory::RingBuffer reader(memory_->TranslatePhysical(ring_ptr_), ring_size_);
