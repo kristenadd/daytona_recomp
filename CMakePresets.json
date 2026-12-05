@@ -205,6 +205,27 @@
             "displayName": "iOS (device) ARM64 Release",
             "inherits": "ios-base",
             "cacheVariables": { "CMAKE_OSX_SYSROOT": "iphoneos" }
+        },
+        {
+            "name": "visionos-base",
+            "hidden": true,
+            "inherits": "ios-base",
+            "cacheVariables": {
+                "CMAKE_SYSTEM_NAME": "visionOS",
+                "CMAKE_OSX_DEPLOYMENT_TARGET": "26.0"
+            }
+        },
+        {
+            "name": "visionos-sim-arm64-release",
+            "displayName": "visionOS Simulator ARM64 Release",
+            "inherits": "visionos-base",
+            "cacheVariables": { "CMAKE_OSX_SYSROOT": "xrsimulator" }
+        },
+        {
+            "name": "visionos-arm64-release",
+            "displayName": "visionOS (Apple Vision Pro) ARM64 Release",
+            "inherits": "visionos-base",
+            "cacheVariables": { "CMAKE_OSX_SYSROOT": "xros" }
         }
     ],
     "buildPresets": [
@@ -225,6 +246,8 @@
         { "name": "mac-arm64-release", "configurePreset": "mac-arm64-release" },
         { "name": "mac-arm64-relwithdebinfo", "configurePreset": "mac-arm64-relwithdebinfo" },
         { "name": "ios-sim-arm64-release", "configurePreset": "ios-sim-arm64-release" },
-        { "name": "ios-arm64-release", "configurePreset": "ios-arm64-release" }
+        { "name": "ios-arm64-release", "configurePreset": "ios-arm64-release" },
+        { "name": "visionos-sim-arm64-release", "configurePreset": "visionos-sim-arm64-release" },
+        { "name": "visionos-arm64-release", "configurePreset": "visionos-arm64-release" }
     ]
 }

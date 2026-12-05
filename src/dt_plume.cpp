@@ -1,4 +1,7 @@
 #include "dt_plume.h"
+#if DAYTONA_VISIONOS
+#include "dt_vision.h"
+#endif
 
 #include "dt_blit_blobs.h"
 #include "dt_guest_mem.h"
@@ -3545,6 +3548,11 @@ bool EnsureWindow() {
             // iOS: plume's Apple glue takes a UIWindow* in the same slot.
             w->nswindow =
                 SDL_GetPointerProperty(props, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr);
+#if DAYTONA_VISIONOS
+            // Apple Vision Pro: the window keeps 16:9 as it is resized, and the
+            // controller is read only while it is the active scene.
+            dt_vision::ConfigureWindow(w->nswindow);
+#endif
 #else
             w->nswindow =
                 SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);

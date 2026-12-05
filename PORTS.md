@@ -11,6 +11,7 @@ live in the [README](README.md); version history is in [CHANGELOG.md](CHANGELOG.
 | Steam Deck / Linux (x64) | `linux-amd64-release` preset (any x64 Linux, WSL included) | ✅ v1.1.10 (Vulkan; built on Ubuntu 26.04 under WSL, so it needs glibc 2.43 or newer; booted on a Steam Deck in desktop mode) |
 | macOS (arm64) | `mac-arm64-release` preset on an Apple Silicon Mac, bundled by `mac-build/build_app.sh` | ✅ v1.1.10 (Vulkan over MoltenVK) |
 | iOS / iPadOS (arm64) | `ios-sim-arm64-release` / `ios-arm64-release` presets on an Apple Silicon Mac, bundled by `ios-build/build_ios_app.sh` | 🧪 Simulator verified (boot, menus, attract, races, touch controls); device build not yet run on hardware. See [ios-build/README.md](ios-build/README.md) |
+| visionOS (Apple Vision Pro, arm64) | `visionos-sim-arm64-release` / `visionos-arm64-release` presets, bundled by `ios-build/build_ios_app.sh vision-sim` / `vision-device` | 🧪 Simulator verified (boot, attract, 60 fps in a 16:9 window) with MoltenVK 1.4.2 built for visionOS 26; controller, resizing and the headset not yet tried. See [ios-build/README.md](ios-build/README.md#apple-vision-pro) |
 
 The `win-amd64-*` presets name `clang`/`clang++` with `-march=x86-64-v3` and
 target `x86_64-pc-windows-msvc`, so configure from a VS developer shell (MSVC

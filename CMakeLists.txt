@@ -136,6 +136,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set_source_files_properties(src/dt_touch_haptics.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 
+# Apple Vision Pro: one resizable window that keeps 16:9, played with a game
+# controller (no touch controls). See src/dt_vision.h and visionos-build/.
+if(CMAKE_SYSTEM_NAME STREQUAL "visionOS")
+    enable_language(OBJCXX)
+    list(APPEND DAYTONA_SOURCES src/dt_vision.mm)
+    set_source_files_properties(src/dt_vision.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
+
 # plume (renderbag) -- the RHI the native renderer targets, replacing rexglue's
 # Xenos GPU emulation. Vendored as a submodule with its own contrib deps (volk,
 # Vulkan-Headers, VulkanMemoryAllocator, D3D12MemoryAllocator), so this does not
@@ -230,7 +238,12 @@ if(WIN32)
     target_link_libraries(daytona PRIVATE winhttp bcrypt shell32)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    target_compile_definitions(daytona PRIVATE DAYTONA_TOUCH_CONTROLS=1)
     target_link_libraries(daytona PRIVATE "-framework CoreHaptics" "-framework UIKit")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "visionOS")
+    target_compile_definitions(daytona PRIVATE DAYTONA_VISIONOS=1)
+    target_link_libraries(daytona PRIVATE "-framework UIKit" "-framework GameController")
 endif()
 
 # X11, for plume's Vulkan backend.

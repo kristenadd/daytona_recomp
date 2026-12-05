@@ -9,6 +9,9 @@
 #include "dt_prepare.h"
 #include "dt_shader_dump.h"
 #include "dt_touch_controls.h"
+#if DAYTONA_VISIONOS
+#include "dt_vision.h"
+#endif
 
 #include "update/self_update.h"
 
@@ -1082,6 +1085,15 @@ protected:
             dt_plume::SetHostWindow(w->GetNativeWindowHandle());
         }
 
+#if DAYTONA_VISIONOS
+        // Apple Vision Pro: while the game window is not the active scene the
+        // controller's values freeze where they were (visionOS sends its input to
+        // the window the player looks at), so the game reads an untouched pad.
+        if (auto* input = static_cast<rex::input::InputSystem*>(runtime()->input_system())) {
+            input->SetActiveCallback([] { return dt_vision::SceneActive(); });
+        }
+#endif
+
         // The GPU plugin is loaded by now, so its cvars exist if it has them.
         // Under plume OnPreSetup has already said these keys do nothing.
         for (const GpuPluginIniSetting& setting : g_ini_gpu_plugin_only) {
@@ -1118,7 +1130,7 @@ protected:
             // counts requests; parity decides open vs close, so a double-press
             // between two presents nets out instead of desyncing.
             dt_plume::SetOverlayPreDraw([this] {
-#if TARGET_OS_IPHONE
+#if DAYTONA_TOUCH_CONTROLS
                 // On-screen controls: a permanent dialog, created here on the
                 // render thread like the settings dialog below.
                 if (touch_overlay_ == nullptr) {
@@ -1156,8 +1168,9 @@ protected:
                         [path = overlay_config_path_] { SaveDaytonaIni(path); });
                 }
             });
-#if TARGET_OS_IPHONE
+#if DAYTONA_TOUCH_CONTROLS
             // A phone has no keyboard: a virtual gamepad driven by touches.
+            // (Not on Apple Vision Pro: it is played with a game controller.)
             dt_touch::Init();
 #endif
             rex::ui::RegisterBind("bind_settings", "F4", "Toggle settings overlay",

@@ -99,3 +99,70 @@ and ticks when a control is pressed.
 - The SDK's GPU plugin loader still `dlopen`s `librexgpu-plume.so` beside the
   executable, which iOS allows for a signed library inside the bundle.
 - The settings overlay (F4 / Start+Select) draws, but has no touch input.
+
+## Apple Vision Pro
+
+A native visionOS app (not the iPad app in compatibility mode), visionOS 26+.
+The same build as iOS: SDL3's UIKit backend, Vulkan over MoltenVK, the
+Documents folder for saves and `game/`. What differs:
+
+- **One window, 16:9.** The game plays in an ordinary visionOS window
+  (1280 × 720 points to start). Move it with its bar and resize it from its
+  corners; it keeps 16:9 (uniform resizing, 640 × 360 to 3840 × 2160 points).
+  The swapchain follows the window at twice its point size. No immersive space.
+- **A game controller is the input** (Xbox, PlayStation, MFi). There are no
+  touch controls. The controller drives the window you are looking at; while you
+  look at another window or system UI the game reads an untouched controller
+  (visionOS freezes the values it would read there, a held throttle included),
+  and back in the window the controller is claimed for it again. Rumble goes
+  through SDL to the controller's haptics.
+- See `src/dt_vision.h` for how; `DAYTONA_VISIONOS` marks the code.
+
+### MoltenVK for visionOS
+
+Homebrew's and the iOS MoltenVK frameworks do not load on visionOS. Build
+MoltenVK's visionOS targets (1.4.2, as for iOS) and put them beside the iOS
+ones, in `../deps/moltenvk-ios/xros/` and `xrsimulator/`.
+
+MoltenVK sets no visionOS deployment target, so by default it requires the
+SDK's visionOS version and will not load on an older headset. Build it, and its
+dependencies, for 26.0 (the game's minimum). `make` does not pass the setting
+on, so call `xcodebuild` directly, and add it to `fetchDependencies`'s
+`xcodebuild` call:
+
+```sh
+git clone --depth 1 --branch v1.4.2 https://github.com/KhronosGroup/MoltenVK.git
+cd MoltenVK
+sed -i '' 's|^\t\t${XC_BUILD_VERBOSITY}\t*\\$|&\n\t\tXROS_DEPLOYMENT_TARGET=26.0 \\|' fetchDependencies
+./fetchDependencies --visionos --visionossim
+for d in "xrOS" "xrOS Simulator"; do
+  xcodebuild build -project MoltenVKPackaging.xcodeproj -scheme "MoltenVK Package (visionOS only)" \
+    -destination "generic/platform=$d" XROS_DEPLOYMENT_TARGET=26.0 -quiet
+done
+F=Package/Release/MoltenVK/dynamic/MoltenVK.xcframework
+ditto $F/xros-arm64/MoltenVK.framework                  ../../moltenvk-ios/xros/MoltenVK.framework
+ditto $F/xros-arm64_x86_64-simulator/MoltenVK.framework ../../moltenvk-ios/xrsimulator/MoltenVK.framework
+vtool -show-build ../../moltenvk-ios/xros/MoltenVK.framework/MoltenVK   # minos 26.0
+```
+
+(The paths assume the clone is in `../deps/src/`.)
+
+### Build
+
+```sh
+cmake --preset visionos-sim-arm64-release            # visionOS Simulator
+cmake --build out/build/visionos-sim-arm64-release --target daytona rexgpu-plume
+ios-build/build_ios_app.sh vision-sim                # -> out/ios-vision-sim/Daytona.app
+xcrun simctl install <device> out/ios-vision-sim/Daytona.app
+
+cmake --preset visionos-arm64-release                # Apple Vision Pro
+cmake --build out/build/visionos-arm64-release --target daytona rexgpu-plume
+BUNDLE_ID=<your app id> PROFILE=~/path/to/visionOS.mobileprovision \
+  ios-build/build_ios_app.sh vision-device           # -> out/ios-vision-device/Daytona.app
+```
+
+The SDK writes its visionOS libraries to `thirdparty/rexglue-sdk/out/xrossim-arm64`
+/ `out/xros-arm64`. Device signing is as for iOS: the profile should grant
+extended virtual addressing and the increased memory limit. The icon is a
+two-layer visionOS image stack made from `src/daytona.ico`
+(`ios-build/make_vision_icon.py`, compiled by `actool`).
