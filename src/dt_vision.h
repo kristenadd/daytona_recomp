@@ -28,4 +28,24 @@ void ConfigureWindow(void* ui_window);
 // controller's input). True until ConfigureWindow has run.
 bool SceneActive();
 
+// Stereoscopic 3D (dt_vision_stereo.swift). A window shows one flat image, so
+// the stereo picture is a RealityKit plane laid over the game's window whose
+// material gives each eye its half of a side-by-side frame.
+//
+// Render thread: show `mtl_texture` (an id<MTLTexture>, BGRA8 sRGB, `width` x
+// `height`, left eye in the left half) as stereo over the window. The GPU must
+// have finished writing it; it is copied before this returns.
+void PresentStereo(void* mtl_texture, unsigned width, unsigned height);
+
+// Render thread: hide the stereo layer, uncovering the flat picture.
+void HideStereo();
+
+// Any thread, once: ask the player, in a system alert over the game's window
+// (shown as soon as the window is on screen), whether to play in 3D or 2D.
+void AskStereo();
+
+// Any thread: the answer -- 1 for 3D, 0 for 2D, -1 while the alert is open
+// (or AskStereo has not been called).
+int StereoChoice();
+
 }  // namespace dt_vision

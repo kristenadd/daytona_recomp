@@ -28,6 +28,10 @@
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/overlay/settings_overlay.h>
+#if DAYTONA_NATIVE_SETTINGS
+#include "dt_settings.h"
+#include <TargetConditionals.h>
+#endif
 #include <imgui.h>
 // For the overlay-scale workaround in the pre-draw hook: walking the ImGui
 // window list needs the internal header. See the lambda for why.
@@ -41,7 +45,10 @@
 // them without touching the driver, and a synthetic F4 key event walks the
 // same path a keyboard press would.
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_joystick.h>
 #include <SDL3/SDL_keycode.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
@@ -735,11 +742,83 @@ private:
 
 }  // namespace
 
+#if DAYTONA_VISIONOS
+REXCVAR_DEFINE_BOOL(vision_3d, true, "Daytona",
+                    "Apple Vision Pro: stereoscopic 3D -- the race behind the window's surface, "
+                    "the sky at infinity, the HUD on the surface");
+REXCVAR_DEFINE_INT32(vision_3d_depth, 40, "Daytona",
+                     "Apple Vision Pro: how deep the 3D goes, 0..100 (100: the distance 5% of "
+                     "the picture's width apart)")
+    .range(0, 100);
+REXCVAR_DEFINE_DOUBLE(vision_3d_convergence, 3.0, "Daytona",
+                      "Apple Vision Pro: the view depth, in the game's units, that sits on the "
+                      "window's surface (nearer comes out of the window)")
+    .range(0.0, 1000.0);
+REXCVAR_DEFINE_BOOL(vision_3d_ask, true, "Daytona",
+                    "Apple Vision Pro: ask at launch whether to play in 3D or 2D (the answer "
+                    "sets vision_3d); off: vision_3d as saved");
+
+// The stereo settings to the renderer; cheap, so called every present. With
+// vision_3d_ask the player is asked first, and the picture stays flat until
+// they answer; the answer then sets vision_3d, which the settings can change.
+static void ApplyVisionStereo() {
+    static bool asked = false, answered = false;
+    if (!answered && rex::cvar::Query<bool>("vision_3d_ask")) {
+        if (!asked) {
+            dt_vision::AskStereo();
+            asked = true;
+        }
+        const int choice = dt_vision::StereoChoice();
+        if (choice < 0) {
+            dt_plume::SetStereo(false, 0, 0.0f);
+            return;
+        }
+        SetCvarBool("vision_3d", choice == 1);
+    }
+    answered = true;
+    dt_plume::SetStereo(rex::cvar::Query<bool>("vision_3d"),
+                        rex::cvar::Query<int32_t>("vision_3d_depth"),
+                        float(rex::cvar::Query<double>("vision_3d_convergence")));
+}
+#endif
+
 REXCVAR_DEFINE_BOOL(update, false, "Daytona",
                     "Check GitHub for a newer release and offer to install it, then quit (Windows)");
 // DAYTONA_VERSION is a bare 1.2.3 on the command line; the updater wants it as a string.
 #define DAYTONA_UPDATE_STR2(x) #x
 #define DAYTONA_UPDATE_STR(x) DAYTONA_UPDATE_STR2(x)
+
+// DT_AUTOPRESS (see OnPostSetup): a scripted virtual pad for unattended runs.
+static void StartAutoPress() {
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) return;
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.name = "Auto Press";
+    const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    static SDL_Joystick* pad = nullptr;
+    pad = id != 0 ? SDL_OpenJoystick(id) : nullptr;
+    if (pad == nullptr) {
+        REXLOG_WARN("DT_AUTOPRESS: no virtual pad: {}", SDL_GetError());
+        return;
+    }
+    SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+    SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+    REXLOG_WARN("DT_AUTOPRESS: pressing START, then A every 1.5 s with the throttle held");
+    SDL_AddTimer(250, [](void*, SDL_TimerID, Uint32) -> Uint32 {
+        static uint32_t tick = 0;
+        ++tick;
+        // 250 ms ticks: START held at ticks 8-9; A held for one tick in six.
+        const bool start = tick == 8 || tick == 9;
+        const bool a = tick > 16 && (tick % 6) == 0;
+        SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_START, start);
+        SDL_SetJoystickVirtualButton(pad, SDL_GAMEPAD_BUTTON_SOUTH, a);
+        SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, tick > 16 ? 32767 : -32768);
+        return 250;
+    }, nullptr);
+}
 
 class DaytonaApp : public rex::ReXApp {
 public:
@@ -1140,7 +1219,13 @@ protected:
             // thread would race the Draw that iterates the list. The bind just
             // counts requests; parity decides open vs close, so a double-press
             // between two presents nets out instead of desyncing.
+#if DAYTONA_VISIONOS
+            ApplyVisionStereo();
+#endif
             dt_plume::SetOverlayPreDraw([this] {
+#if DAYTONA_VISIONOS
+                ApplyVisionStereo();
+#endif
 #if DAYTONA_TOUCH_CONTROLS
                 // On-screen controls: a permanent dialog, created here on the
                 // render thread like the settings dialog below.
@@ -1169,6 +1254,12 @@ protected:
                 }
                 const int toggles = overlay_toggle_requests_.exchange(0);
                 if ((toggles & 1) == 0) return;
+#if DAYTONA_NATIVE_SETTINGS
+                // Mac, iPhone / iPad, Apple Vision Pro: the same settings in
+                // the platform's own UI (dt_settings.h).
+                dt_settings::Toggle();
+                return;
+#endif
                 if (overlay_settings_) {
                     overlay_settings_.reset();
                 } else {
@@ -1183,6 +1274,32 @@ protected:
             // A phone has no keyboard: a virtual gamepad driven by touches.
             // (Not on Apple Vision Pro: it is played with a game controller.)
             dt_touch::Init();
+#endif
+#if DAYTONA_NATIVE_SETTINGS
+            {
+                dt_settings::Hooks hooks;
+                hooks.save = [path = overlay_config_path_] { SaveDaytonaIni(path); };
+                hooks.config_name = overlay_config_path_.filename().string();
+#if !TARGET_OS_IPHONE
+                hooks.quit = [this] { RequestQuit("settings"); };
+                hooks.get_fullscreen = [this] {
+                    rex::ui::Window* w = window();
+                    return w != nullptr ? w->IsFullscreen()
+                                        : rex::cvar::Query<bool>("fullscreen");
+                };
+                hooks.set_fullscreen = [this](bool fullscreen) {
+                    if (rex::ui::Window* w = window()) {
+                        w->app_context().CallInUIThreadDeferred(
+                            [w, fullscreen] { w->SetFullscreen(fullscreen); });
+                    }
+                };
+#endif
+                dt_settings::Configure(std::move(hooks));
+            }
+#if DAYTONA_TOUCH_CONTROLS
+            // The touch controls' gear opens it on a phone with no controller.
+            dt_touch::SetSettingsAction([this] { overlay_toggle_requests_.fetch_add(1); });
+#endif
 #endif
             rex::ui::RegisterBind("bind_settings", "F4", "Toggle settings overlay",
                                   [this] { overlay_toggle_requests_.fetch_add(1); });
@@ -1262,6 +1379,13 @@ protected:
                 return true;
             },
             this);
+
+        // DT_AUTOPRESS=1 (diagnostics): a virtual pad that presses START once,
+        // then A every 1.5 s with the throttle held, so an unattended run gets
+        // from the title screen into a race (menus take their defaults).
+        if (const char* press = std::getenv("DT_AUTOPRESS"); press && press[0] == '1') {
+            StartAutoPress();
+        }
 
         // DT_QUIT_AFTER=<seconds>: quit through RequestQuit after that long.
         // An unattended run ends by the real quit path instead of being killed,

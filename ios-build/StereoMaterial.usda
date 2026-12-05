@@ -1,0 +1,78 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+# Daytona USA on Apple Vision Pro: the stereo picture's material
+# (src/dt_vision_stereo.swift). StereoFrame holds both eyes side by side, the
+# left eye in the left half. The plane's UVs are squeezed into one half, and
+# the right eye's moved over to the other, chosen per eye by the camera-index
+# switch; a single-view render (the Simulator, a screen capture) gets the left
+# eye. Unlit, with no tone mapping, so the game's colours reach the display
+# unchanged.
+
+def Xform "Root"
+{
+    def Material "StereoMaterial"
+    {
+        asset inputs:StereoFrame
+        token outputs:mtlx:surface.connect = </Root/StereoMaterial/Unlit.outputs:out>
+        token outputs:realitykit:vertex
+
+        def Shader "Unlit"
+        {
+            uniform token info:id = "ND_realitykit_unlit_surfaceshader"
+            bool inputs:applyPostProcessToneMap = 0
+            bool inputs:hasPremultipliedAlpha = 0
+            color3f inputs:color.connect = </Root/StereoMaterial/Sample.outputs:out>
+            float inputs:opacity = 1
+            token outputs:out
+        }
+
+        def Shader "PlaneUV"
+        {
+            uniform token info:id = "ND_texcoord_vector2"
+            float2 outputs:out
+        }
+
+        # u 0..1 -> 0..0.5: the left half.
+        def Shader "LeftHalf"
+        {
+            uniform token info:id = "ND_multiply_vector2"
+            float2 inputs:in1.connect = </Root/StereoMaterial/PlaneUV.outputs:out>
+            float2 inputs:in2 = (0.5, 1)
+            float2 outputs:out
+        }
+
+        # ... and 0.5..1: the right half.
+        def Shader "RightHalf"
+        {
+            uniform token info:id = "ND_add_vector2"
+            float2 inputs:in1.connect = </Root/StereoMaterial/LeftHalf.outputs:out>
+            float2 inputs:in2 = (0.5, 0)
+            float2 outputs:out
+        }
+
+        def Shader "PerEye"
+        {
+            uniform token info:id = "ND_realitykit_geometry_switch_cameraindex_vector2"
+            float2 inputs:mono.connect = </Root/StereoMaterial/LeftHalf.outputs:out>
+            float2 inputs:left.connect = </Root/StereoMaterial/LeftHalf.outputs:out>
+            float2 inputs:right.connect = </Root/StereoMaterial/RightHalf.outputs:out>
+            float2 outputs:out
+        }
+
+        def Shader "Sample"
+        {
+            uniform token info:id = "ND_image_color3"
+            asset inputs:file.connect = </Root/StereoMaterial.inputs:StereoFrame>
+            string inputs:filtertype = "linear"
+            string inputs:uaddressmode = "clamp"
+            string inputs:vaddressmode = "clamp"
+            float2 inputs:texcoord.connect = </Root/StereoMaterial/PerEye.outputs:out>
+            color3f outputs:out
+        }
+    }
+}

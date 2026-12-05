@@ -1,0 +1,4 @@
+module DaytonaSettingsC {
+    header "dt_settings_c.h"
+    export *
+}

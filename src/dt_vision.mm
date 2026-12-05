@@ -7,6 +7,13 @@
 #include <atomic>
 #include <cstdio>
 
+// dt_vision_stereo.swift
+extern "C" void dt_vision_stereo_attach(void* window);
+extern "C" void dt_vision_stereo_present(void* texture, uint32_t width, uint32_t height);
+extern "C" void dt_vision_stereo_hide();
+extern "C" void dt_vision_stereo_ask();
+extern "C" int32_t dt_vision_stereo_choice();
+
 namespace dt_vision {
 namespace {
 
@@ -70,6 +77,7 @@ void SetActive(bool active) {
 void ConfigureWindow(void* ui_window) {
     if (g_window != nil || ui_window == nullptr) return;
     g_window = (__bridge UIWindow*)ui_window;
+    dt_vision_stereo_attach((__bridge void*)g_window);
     UIWindowScene* scene = g_window.windowScene;
     if (scene == nil) {
         Log(@"the game window has no scene: free resizing, controller always read");
@@ -94,5 +102,15 @@ void ConfigureWindow(void* ui_window) {
 }
 
 bool SceneActive() { return g_active.load(std::memory_order_relaxed); }
+
+void PresentStereo(void* mtl_texture, unsigned width, unsigned height) {
+    dt_vision_stereo_present(mtl_texture, width, height);
+}
+
+void HideStereo() { dt_vision_stereo_hide(); }
+
+void AskStereo() { dt_vision_stereo_ask(); }
+
+int StereoChoice() { return dt_vision_stereo_choice(); }
 
 }  // namespace dt_vision

@@ -234,7 +234,7 @@ thirdparty/smol-v       SPIR-V compression (Vulkan path)
 |---------|--------|
 | Native rendering (D3D12/Vulkan through plume, replacing GPU emulation) | **Done** -- the default on this branch |
 | Arbitrary window size / resolution scaling | **Done** (aspect-fit blit; `resolution` in daytona.ini; F11 fullscreen) |
-| In-game settings overlay (rebinding, resolution, save-to-config, quit) | **Done** (F4, or Start+Select on a pad; hold Start+Select 3 s to quit) |
+| In-game settings overlay (rebinding, resolution, save-to-config, quit) | **Done** (F4, or Start+Select on a pad; hold Start+Select 3 s to quit). A native screen on Mac, iPhone / iPad and Apple Vision Pro; ImGui on Windows and Linux |
 | Windows build | **Done** (beta) |
 | Linux / Steam Deck build (native Vulkan, no Proton) | **Done** (beta) |
 | macOS build (arm64, Vulkan via MoltenVK) | **Done** (beta; see `mac-build/build_app.sh`) |

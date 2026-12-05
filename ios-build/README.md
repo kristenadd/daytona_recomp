@@ -98,7 +98,14 @@ and ticks when a control is pressed.
   an iPhone. The Simulator composites differently and never showed it.
 - The SDK's GPU plugin loader still `dlopen`s `librexgpu-plume.so` beside the
   executable, which iOS allows for a signed library inside the bundle.
-- The settings overlay (F4 / Start+Select) draws, but has no touch input.
+- **Settings** are a native screen (F4, Start+Select on a controller, or the
+  gear at the top left of the touch controls' menu layout): the settings of
+  the SDK's ImGui overlay, from the same list, shown with the system's own
+  switches, menus and sliders (`src/dt_settings.h`, `src/dt_settings_ui.swift`;
+  the Mac has it too). Changes apply at once and are saved to `daytona.ini`
+  when it closes. `DT_OVERLAY_OPEN=1` opens it at launch and
+  `DT_SETTINGS_PAGE=<category>` (`Audio`, `Daytona`, `Input/Keybinds/Controller`
+  ...) picks the page, for screenshots.
 
 ## Apple Vision Pro
 
@@ -116,6 +123,22 @@ Documents folder for saves and `game/`. What differs:
   (visionOS freezes the values it would read there, a held throttle included),
   and back in the window the controller is claimed for it again. Rumble goes
   through SDL to the controller's haptics.
+- **Stereoscopic 3D.** At launch a system alert asks whether to play in 3D
+  or 2D (pinch to answer); the picture stays flat until you do, and the answer
+  sets `vision_3d`. `vision_3d_ask = false` skips the question and keeps
+  `vision_3d` as saved. The race sits behind the window's
+  surface, the sky and distant backdrop at infinity, and the HUD on the
+  surface. The renderer draws every frame a second time for the right eye
+  with its projection moved by depth (`src/dt_plume.cpp`, the notes above
+  `g_cmd_r`), and a RealityKit plane over the window shows each eye its half
+  of the pair (`src/dt_vision_stereo.swift`, `ios-build/StereoMaterial.usda`).
+  Settings (the 3D page of the settings screen, F4 / Start+Select, or
+  `daytona.ini`): `vision_3d` on/off,
+  `vision_3d_depth` 0..100 (default 40), `vision_3d_convergence` (the view
+  depth on the window's surface, default 3).
+  `DT_STEREO=1` renders the right eye on any platform; with `DT_CAPTURE_DIR`
+  each captured frame gets a `frame_N_right.bmp` beside it, for checking depth
+  without a headset.
 - See `src/dt_vision.h` for how; `DAYTONA_VISIONOS` marks the code.
 
 ### MoltenVK for visionOS

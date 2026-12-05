@@ -149,6 +149,14 @@ bool PlayerRaceOnScreen();
 
 void BuildPipelines(const char* reason);
 
+// Stereoscopic 3D (Apple Vision Pro): render a right eye beside the frame and,
+// on visionOS, show the pair in the window. `depth` 0..100 is how far behind
+// the window the distance sits (100: 5% of the picture's width apart);
+// `convergence` is the view depth, in the game's units, that sits on the
+// window's surface. Any thread; takes effect at the next frame. DT_STEREO=1
+// in the environment keeps it on regardless.
+void SetStereo(bool enabled, int depth, float convergence);
+
 // True when a combination has been discovered that has no pipeline yet.
 //
 // The caller that matters is the guest Swap hook. Building on discovery INSIDE

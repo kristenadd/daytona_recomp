@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <initializer_list>
 #include <mutex>
 #include <string>
@@ -47,9 +48,10 @@ namespace {
 
 enum Id : int {
     SteerL, SteerR, Gas, Brake, View, ShiftDown, ShiftUp, Pause,
-    BA, BB, BX, BY, BStart, Stick, Knob, IdCount
+    BA, BB, BX, BY, BStart, Gear, Stick, Knob, IdCount
 };
 enum class Layout { None, Race, Menu };
+std::function<void()> g_settings_action;   // SetSettingsAction
 enum class Target { None, Steer, Pedals, Button, Gesture, Stick };
 struct Widget {
     float cx{}, cy{}, w{}, h{};
@@ -202,12 +204,14 @@ void build_layout() {
         put(BA, cx, cy + d, size, size, true);
         // Small, above the diamond, to its right: "PRESS START", and pause's exit.
         put(BStart, cx + 0.07f, cy - d - 0.14f, 0.08f, 0.08f, true);
+        // Top left: the settings (dt_settings.h), when the app has them.
+        if (g_settings_action) put(Gear, left + 0.05f, top + 0.05f, 0.08f, 0.08f, true);
     }
 }
 
 int hit_button(float x, float y) {
     // Buttons only (the steering arrows and pedals are zones).
-    for (int id : {View, ShiftDown, ShiftUp, Pause, BA, BB, BX, BY, BStart}) {
+    for (int id : {View, ShiftDown, ShiftUp, Pause, BA, BB, BX, BY, BStart, Gear}) {
         const auto& w = s.w[id];
         if (w.shown && std::hypot(x - w.cx, y - w.cy) <= w.w * 0.62f) return id;
     }
@@ -445,8 +449,13 @@ void tick() {
         }
     }
     // A light tick for each control pressed (not the steering arrows or the pedals: held).
-    for (int id : {View, ShiftDown, ShiftUp, Pause, BA, BB, BX, BY, BStart}) {
+    for (int id : {View, ShiftDown, ShiftUp, Pause, BA, BB, BX, BY, BStart, Gear}) {
         if (s.pressed[id] && !before[id]) HapticsTick();
+    }
+    // The gear opens the settings when it is let go (the press is not the pad's).
+    if (!s.pressed[Gear] && before[Gear] && g_settings_action) {
+        tlog("[touch] settings\n");
+        g_settings_action();
     }
     // The pause button switches to the menu controls for the pause menu (the
     // HUD may stay drawn under it); A / B / START there returns to the race
@@ -638,6 +647,19 @@ void draw_widget(ImDrawList* dl, Id id, const Widget& w, float h, float alpha) {
             p.line({{0.f, 0.f}, {0.f, 0.40f}}, lw, c);
             break;
         }
+        case Gear: {   // a cog: eight teeth round a ring
+            button();
+            for (int i = 0; i < 8; ++i) {
+                const float a = i * 0.785398f, ca = std::cos(a), sa = std::sin(a);
+                const float r0 = 0.30f, r1 = 0.50f, hw = 0.09f;
+                p.fill_poly({{ca * r0 - sa * hw, sa * r0 + ca * hw},
+                             {ca * r1 - sa * hw, sa * r1 + ca * hw},
+                             {ca * r1 + sa * hw, sa * r1 - ca * hw},
+                             {ca * r0 + sa * hw, sa * r0 - ca * hw}});
+            }
+            p.ring(0.28f, 0.14f);
+            break;
+        }
         case BStart:   // the Xbox 360 START symbol
             button();
             p.fill_poly({{-0.22f, -0.36f}, {0.36f, 0.f}, {-0.22f, 0.36f}});
@@ -824,6 +846,8 @@ void Init() {
     tlog("[touch] ready (DT_IOS_TOUCH=%d)\n", mode_env());
     REXLOG_WARN("touch controls: ready (shown while no game controller is connected)");
 }
+
+void SetSettingsAction(std::function<void()> action) { g_settings_action = std::move(action); }
 
 std::unique_ptr<rex::ui::ImGuiDialog> CreateOverlay(rex::ui::ImGuiDrawer* drawer) {
     return std::make_unique<TouchOverlay>(drawer);

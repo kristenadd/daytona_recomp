@@ -29,6 +29,7 @@
 // Touch diagnostics go to Library/Caches/touch.log in the app's container.
 #pragma once
 
+#include <functional>
 #include <memory>
 
 namespace rex::ui {
@@ -46,6 +47,10 @@ void Init();
 // it on the render thread (the overlay pre-draw hook); destroy it before the
 // drawer.
 std::unique_ptr<rex::ui::ImGuiDialog> CreateOverlay(rex::ui::ImGuiDrawer* drawer);
+
+// Show a gear in the menu controls (top left) that calls `action` when tapped:
+// the settings screen. Render thread. Call before the overlay is created.
+void SetSettingsAction(std::function<void()> action);
 
 // Haptics (dt_touch_haptics.mm; iPhone only, iPads have no Taptic Engine): the
 // pad's two rumble motors 0..1, and a light tick for a pressed touch control.

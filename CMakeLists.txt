@@ -128,6 +128,12 @@ set(DAYTONA_SOURCES
     src/dt_shader_patchtest.cpp
 )
 
+# Apple platforms: the native settings screen's model (see src/dt_settings.h;
+# its SwiftUI side is added below).
+if(APPLE)
+    list(APPEND DAYTONA_SOURCES src/dt_settings.cpp)
+endif()
+
 # iPhone / iPad: on-screen touch controls (a virtual SDL gamepad) and their
 # Taptic Engine haptics. See src/dt_touch_controls.h.
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -226,6 +232,10 @@ endif()
 # Version for the window title (see main.cpp OnPreLaunchModule). Passed unquoted
 # and stringized in-source so it survives both the clang-cl and clang++ drivers.
 target_compile_definitions(daytona PRIVATE DAYTONA_VERSION=${PROJECT_VERSION})
+if(APPLE)
+    # F4 / Start+Select open the native settings screen (src/dt_settings.h).
+    target_compile_definitions(daytona PRIVATE DAYTONA_NATIVE_SETTINGS=1)
+endif()
 
 # plume. Linked but inert unless DT_PLUME is set in the environment -- see
 # src/dt_plume.cpp.
@@ -244,6 +254,70 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "visionOS")
     target_compile_definitions(daytona PRIVATE DAYTONA_VISIONOS=1)
     target_link_libraries(daytona PRIVATE "-framework UIKit" "-framework GameController")
+endif()
+
+# Apple platforms: the parts written in Swift -- the native settings screen
+# (src/dt_settings_ui.swift, all three; see src/dt_settings.h) and, on Apple
+# Vision Pro, the stereoscopic 3D layer over the window (dt_vision_stereo.swift,
+# which loads ios-build/StereoMaterial.usda, copied into the bundle by
+# build_ios_app.sh). A library of its own, away from the C++ target's compile
+# options, which swiftc does not take; clang links the app, so the Swift
+# runtime's library folders are passed on. swiftc is told the platform itself:
+# CMake's Swift support would otherwise build for the Mac.
+if(APPLE)
+    list(APPEND DAYTONA_APPLE_SWIFT src/dt_settings_ui.swift)
+    if(CMAKE_SYSTEM_NAME STREQUAL "visionOS")
+        list(APPEND DAYTONA_APPLE_SWIFT src/dt_vision_stereo.swift)
+        set(_dt_triple "arm64-apple-xros${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        set(_dt_swift_platform xros)
+        set(_dt_sim_platform xrsimulator)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        set(_dt_triple "arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        set(_dt_swift_platform iphoneos)
+        set(_dt_sim_platform iphonesimulator)
+    else()
+        # The Mac app's minimum (mac-build/build_app.sh, LSMinimumSystemVersion).
+        set(_dt_triple "arm64-apple-macosx13.0")
+        set(_dt_swift_platform macosx)
+        set(_dt_sim_platform macosx)
+    endif()
+    if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+        set(_dt_triple "${_dt_triple}-simulator")
+        set(_dt_swift_platform ${_dt_sim_platform})
+    endif()
+    set(CMAKE_Swift_COMPILER_TARGET "${_dt_triple}")
+    enable_language(Swift)
+    add_library(daytona_swift STATIC ${DAYTONA_APPLE_SWIFT})
+    set_target_properties(daytona_swift PROPERTIES Swift_LANGUAGE_VERSION 5)
+    # The settings model's C interface, imported as the DaytonaSettingsC module.
+    target_include_directories(daytona_swift PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/settings_c")
+    target_link_libraries(daytona PRIVATE daytona_swift "-framework SwiftUI")
+    if(CMAKE_SYSTEM_NAME STREQUAL "visionOS")
+        target_link_libraries(daytona PRIVATE "-framework RealityKit" "-framework Metal")
+    elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_link_libraries(daytona PRIVATE "-framework AppKit")
+    endif()
+    execute_process(COMMAND xcrun --find swiftc OUTPUT_VARIABLE _dt_swiftc
+                    OUTPUT_STRIP_TRAILING_WHITESPACE)
+    get_filename_component(_dt_toolchain "${_dt_swiftc}" DIRECTORY)
+    get_filename_component(_dt_toolchain "${_dt_toolchain}" DIRECTORY)
+    execute_process(COMMAND xcrun --sdk ${_dt_swift_platform} --show-sdk-path
+                    OUTPUT_VARIABLE _dt_sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+    set_target_properties(daytona PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_options(daytona PRIVATE "-L${_dt_sdk}/usr/lib/swift"
+                                        "-L${_dt_toolchain}/lib/swift/${_dt_swift_platform}")
+    # SwiftUI's availability checks call ___isPlatformVersionAtLeast, from the
+    # compiler's runtime library, which Homebrew's clang has only for the Mac:
+    # Xcode's, for iPhone / iPad and Apple Vision Pro.
+    if(NOT _dt_swift_platform STREQUAL "macosx")
+        set(_dt_rt_names iphoneos ios iphonesimulator iossim xros xros xrsimulator xrossim)
+        list(FIND _dt_rt_names ${_dt_swift_platform} _dt_rt_index)
+        math(EXPR _dt_rt_index "${_dt_rt_index} + 1")
+        list(GET _dt_rt_names ${_dt_rt_index} _dt_rt)
+        execute_process(COMMAND xcrun clang -print-resource-dir
+                        OUTPUT_VARIABLE _dt_resource OUTPUT_STRIP_TRAILING_WHITESPACE)
+        target_link_libraries(daytona PRIVATE "${_dt_resource}/lib/darwin/libclang_rt.${_dt_rt}.a")
+    endif()
 endif()
 
 # X11, for plume's Vulkan backend.

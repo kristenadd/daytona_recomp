@@ -110,6 +110,9 @@ elif [ -f "$ICONS/icon.png" ] && cp "$ICONS/icon.png" "$WORK/base.png" \
   sips -z 167 167 "$WORK/base.png" --out "$APP/AppIcon83.5x83.5@2x~ipad.png" >/dev/null
 fi
 rm -rf "$WORK"
+# visionOS: the stereo picture's RealityKit material (src/dt_vision_stereo.swift
+# loads it from the bundle's root).
+[ "$VISION" = 1 ] && cp "$ROOT/ios-build/StereoMaterial.usda" "$APP/StereoMaterial.usda"
 
 echo "[6/7] Info.plist"
 if [ "$VISION" = 1 ]; then

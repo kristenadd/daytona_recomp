@@ -1,6 +1,7 @@
 #include "dt_plume.h"
 #if DAYTONA_VISIONOS
 #include "dt_vision.h"
+#include "plume_vulkan.h"
 #endif
 
 #include "dt_blit_blobs.h"
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -139,6 +141,11 @@ bool g_guest_writeback = false;
 // on immediately -- see the frame-slot block further down for what that needs.
 // DT_PLUME_RING=0 waits every frame, as it used to.
 bool g_ring = true;
+// Stereo (Apple Vision Pro, or DT_STEREO=1): see the notes above g_cmd_r.
+std::atomic<bool> g_stereo_want{false};     // the setting (or DT_STEREO) is on
+std::atomic<float> g_stereo_sep{0.04f};     // NDC shift at infinity
+std::atomic<float> g_stereo_conv{3.0f};     // view depth of the window's surface
+bool g_stereo_env = false;                  // DT_STEREO=1
 
 // Accumulate elapsed milliseconds for the lifetime of the scope. Unconditional,
 // unlike ProfMs above: used where a bucket is entered a few times a frame rather
@@ -1058,6 +1065,11 @@ bool Init() {
                     "this frame's pixels on the CPU, so its completion cannot be deferred");
     }
     if (const char* p = std::getenv("DT_PLUME_ARENA")) g_arena = std::atoi(p) != 0;
+    if (const char* p = std::getenv("DT_STEREO"); p != nullptr && std::atoi(p) != 0) {
+        g_stereo_env = true;
+        g_stereo_want.store(true);
+        REXLOG_WARN("plume: DT_STEREO -- rendering a right eye");
+    }
     if (const char* p = std::getenv("DT_PLUME_SWAPPRESENT")) g_swap_present = std::atoi(p) != 0;
     if (const char* p = std::getenv("DT_PLUME_STATECENSUS")) g_statecensus = std::atoi(p) != 0;
     if (const char* p = std::getenv("DT_PLUME_DEPTHSTATE")) g_depthstate = std::atoi(p) != 0;
@@ -2457,6 +2469,58 @@ std::unique_ptr<plume::RenderTexture> g_color_target;
 std::unique_ptr<plume::RenderTexture> g_depth_target;
 std::unique_ptr<plume::RenderFramebuffer> g_framebuffer;
 std::unique_ptr<plume::RenderBuffer> g_readback;
+
+// ── Stereo: the right eye (Apple Vision Pro) ────────────────────────────────
+//
+// With stereo on, every draw is recorded twice: into the frame target as
+// always (the left eye, unchanged, so the flat picture and every diagnostic
+// are what they were), and into a second target of the same size with the
+// projection moved for the right eye. The four vertex shaders all transform
+// by one matrix, c72..c75 of the vertex constant file, as
+//
+//     clip = P.x*c72 + P.y*c73 + P.z*c74 + c75          (P.w is 1)
+//
+// so the right eye needs no shader change: its copy of the constant file has
+// that matrix rewritten (StereoMatrix below) to
+//
+//     clip.x += s * (clip.w - convergence)
+//
+// which leaves points at view depth `convergence` on the window's surface and
+// moves farther ones behind it, up to `s` (in NDC, 2 = the picture's width) at
+// infinity. Three kinds of draw, told apart by the matrix:
+//   - the 3D world: a perspective matrix (clip.w = the view depth P.z);
+//   - the backdrop behind it, sky and distant scenery: screen-space quads at
+//     P.z = 0 whose matrix puts them at a fixed w (~2000, from c75.w). Those
+//     get exactly `s`, i.e. infinity, so the sky is behind everything;
+//   - 2D (HUD, menus, text): an orthographic matrix, w = 1 whatever P is.
+//     Left alone: they stay on the window's surface.
+// Nearer than `convergence` comes out of the window a little: a matrix cannot
+// clamp, and the game's camera sits close behind the car.
+//
+// The two eyes are copied side by side into one image at the guest's Swap and
+// handed to dt_vision, which shows them in the window through RealityKit.
+// DT_STEREO=1 renders the right eye on any platform (the capture then writes
+// frame_N_right.bmp beside each frame), for checking the depth without a headset.
+// (g_stereo_want, g_stereo_sep, g_stereo_conv and g_stereo_env are declared
+// with the other levers, above, because the env parser reads them there.)
+bool g_frame_stereo = false;                // the open frame records a right eye
+bool g_closed_stereo = false;               // the last closed frame did
+bool g_stereo_failed = false;               // could not create the right eye; stay off
+bool g_stereo_primed = false;               // the right target has been cleared once
+bool g_stereo_shown = false;                // dt_vision has a stereo frame up
+std::unique_ptr<plume::RenderCommandList> g_cmd_r, g_cmd_r_alt;
+std::unique_ptr<plume::RenderTexture> g_color_r;
+std::unique_ptr<plume::RenderTexture> g_depth_r;
+std::unique_ptr<plume::RenderFramebuffer> g_framebuffer_r;
+std::unique_ptr<plume::RenderBuffer> g_readback_r;
+// The resolved scene, which the HUD pass draws back full screen: the right
+// eye keeps its own, refreshed with the frame target's (g_resolve_mirror).
+std::unique_ptr<plume::RenderTexture> g_resolve_mirror_r;
+// Per frame (BeginFrame..EndFrame, i.e. per pass): a world (perspective) draw
+// has been recorded; the resolved scene has been drawn back (the HUD pass).
+bool g_seg_world = false;
+bool g_seg_composite = false;
+
 enum class OffscreenState { kNone, kReady, kFailed };
 OffscreenState g_offscreen = OffscreenState::kNone;
 
@@ -2711,6 +2775,12 @@ UploadSpan TakeUpload(uint64_t bytes, uint64_t align, plume::RenderBufferFlags f
 // constant files themselves, since that is where it is written).
 UploadSpan g_cb_vs, g_cb_ps;
 uint32_t g_cb_gen = UINT32_MAX;
+// The right eye's vertex constant file (g_vs_constants with its projection
+// moved, see StereoMatrix), uploaded with g_cb_vs; g_cb_vs_r_shifted is false
+// for an orthographic (2D) matrix, which both eyes then share.
+UploadSpan g_cb_vs_r;
+bool g_cb_vs_r_shifted = false;
+bool g_cb_vs_r_backdrop = false;   // ... and it is the backdrop's matrix
 
 // Called at the top of each frame, once the previous frame's fence has been
 // waited on. Also drops the constant-file spans, because they point into arena
@@ -2721,6 +2791,7 @@ void ArenaRewind() {
     g_arena_peak = 0;
     g_cb_vs = UploadSpan();
     g_cb_ps = UploadSpan();
+    g_cb_vs_r = UploadSpan();
     g_cb_gen = UINT32_MAX;
 }
 
@@ -3081,6 +3152,28 @@ plume::RenderComponentMapping MirrorComponentMap(uint32_t swizzle) {
 // A heap slot showing the mirror as this binding's texture, created on first
 // use. One slot per cache key, so the two swizzles the game's two 1080p
 // destinations carry get two views of the SAME texture rather than two copies.
+// Mirror heap slot -> its swizzle, and -> the same view of the right eye's
+// mirror (made when the right eye first samples it).
+std::unordered_map<uint32_t, uint32_t> g_mirror_swizzle;
+std::unordered_map<uint32_t, uint32_t> g_mirror_right;
+
+uint32_t RightMirrorSlot(uint32_t left_slot) {
+    if (auto it = g_mirror_right.find(left_slot); it != g_mirror_right.end()) return it->second;
+    const auto sw = g_mirror_swizzle.find(left_slot);
+    if (sw == g_mirror_swizzle.end() || g_resolve_mirror_r == nullptr) return UINT32_MAX;
+    plume::RenderTextureViewDesc desc = plume::RenderTextureViewDesc::Texture2D(kRenderTargetFormat);
+    desc.componentMapping = MirrorComponentMap(sw->second);
+    auto view = g_resolve_mirror_r->createTextureView(desc);
+    if (view == nullptr) return UINT32_MAX;
+    const uint32_t slot = AllocTextureSlot();
+    if (slot == UINT32_MAX) return UINT32_MAX;
+    g_texture_set->setTexture(slot, g_resolve_mirror_r.get(),
+                              plume::RenderTextureLayout::SHADER_READ, view.get());
+    g_mirror_views.push_back(std::move(view));
+    g_mirror_right[left_slot] = slot;
+    return slot;
+}
+
 uint32_t EnsureMirrorSlot(uint64_t key, const DecodedTexture& t) {
     auto it = g_mirror_slots.find(key);
     if (it != g_mirror_slots.end()) return it->second;
@@ -3102,6 +3195,7 @@ uint32_t EnsureMirrorSlot(uint64_t key, const DecodedTexture& t) {
                               plume::RenderTextureLayout::SHADER_READ, view.get());
     g_mirror_views.push_back(std::move(view));
     g_mirror_slots[key] = slot;
+    g_mirror_swizzle[slot] = t.swizzle;
     REXLOG_WARN("plume: resolve destination {:08X} {}x{} swizzle {} -> mirror heap slot {} "
                 "({}x{} frame target, sampled instead of re-uploaded)",
                 t.base_address, t.width, t.height, SwizzleName(t.swizzle), slot, kFrameW, kFrameH);
@@ -4489,17 +4583,95 @@ void Step(const char* what) {
 // Execute a clear the guest asked for, into the currently open command list.
 // The flag layout is the console's, not the PC one: TARGET is four bits, one
 // per MRT slot (d3d9types.h:192), so the colour test is a mask and not == 1.
-void ApplyGuestClear(uint32_t flags) {
+void ApplyGuestClearTo(plume::RenderCommandList* cmd, uint32_t flags) {
     if ((flags & 0x0Fu) != 0) {
-        g_cmd->clearColor(0, plume::RenderColor(g_clear_color[0], g_clear_color[1],
-                                                g_clear_color[2], g_clear_color[3]));
+        cmd->clearColor(0, plume::RenderColor(g_clear_color[0], g_clear_color[1],
+                                              g_clear_color[2], g_clear_color[3]));
     }
     const bool depth = (flags & 0x10u) != 0;      // D3DCLEAR_ZBUFFER
     const bool stencil = (flags & 0x20u) != 0;    // D3DCLEAR_STENCIL
     if (depth || stencil) {
-        g_cmd->clearDepthStencil(depth, stencil, g_clear_z, g_clear_stencil);
+        cmd->clearDepthStencil(depth, stencil, g_clear_z, g_clear_stencil);
     }
 }
+
+// Both eyes, when the open frame records a right eye.
+void ApplyGuestClear(uint32_t flags) {
+    ApplyGuestClearTo(g_cmd.get(), flags);
+    if (g_frame_stereo) ApplyGuestClearTo(g_cmd_r.get(), flags);
+}
+
+// The right eye's target, depth and command lists, made the first time stereo
+// is wanted. False (and stereo stays off for the run) if they cannot be.
+bool EnsureStereoTargets() {
+    if (g_color_r != nullptr) return true;
+    if (g_stereo_failed) return false;
+    g_stereo_failed = true;   // until everything below exists
+    g_cmd_r = g_queue->createCommandList();
+    g_cmd_r_alt = g_queue->createCommandList();
+    g_color_r = g_device->createTexture(
+        plume::RenderTextureDesc::ColorTarget(g_rt_w, g_rt_h, kRenderTargetFormat));
+    g_depth_r = g_device->createTexture(
+        plume::RenderTextureDesc::DepthTarget(g_rt_w, g_rt_h, kDepthTargetFormat));
+    if (g_cmd_r == nullptr || g_cmd_r_alt == nullptr || g_color_r == nullptr ||
+        g_depth_r == nullptr) {
+        REXLOG_WARN("plume: stereo -- could not create the right eye's target; 3D is off");
+        g_color_r.reset();
+        return false;
+    }
+    const plume::RenderTexture* color = g_color_r.get();
+    g_framebuffer_r = g_device->createFramebuffer(
+        plume::RenderFramebufferDesc(&color, 1, g_depth_r.get()));
+    g_readback_r = g_device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(
+        uint64_t(g_rt_w) * g_rt_h * 4));
+    if (g_framebuffer_r == nullptr) {
+        REXLOG_WARN("plume: stereo -- could not create the right eye's framebuffer; 3D is off");
+        g_color_r.reset();
+        return false;
+    }
+    if (g_resolve_mirror != nullptr) {
+        g_resolve_mirror_r = g_device->createTexture(
+            plume::RenderTextureDesc::Texture2D(g_rt_w, g_rt_h, 1, kRenderTargetFormat));
+        if (g_resolve_mirror_r != nullptr) {
+            // Sampled as SHADER_READ, possibly before the first refresh.
+            g_upload_cmd->begin();
+            const plume::RenderTextureBarrier to_read(g_resolve_mirror_r.get(),
+                                                      plume::RenderTextureLayout::SHADER_READ);
+            g_upload_cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_read, 1);
+            g_upload_cmd->end();
+            const plume::RenderCommandList* lists[] = {g_upload_cmd.get()};
+            g_queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, g_upload_fence.get());
+            g_queue->waitForCommandFence(g_upload_fence.get());
+        }
+    }
+    g_stereo_failed = false;
+    REXLOG_WARN("plume: stereo -- right eye {}x{}, separation {:.3f}, convergence {:.1f}",
+                g_rt_w, g_rt_h, g_stereo_sep.load(), g_stereo_conv.load());
+    return true;
+}
+
+// The right eye's projection, from the left eye's c72..c75 (see the stereo
+// notes above g_stereo_want). Returns false, leaving `m` alone, for a 2D
+// (orthographic) matrix.
+bool StereoMatrix(float (*m)[4], bool& backdrop) {
+    backdrop = false;
+    float* c[4] = {m[72], m[73], m[74], m[75]};
+    const bool depth_varies = c[0][3] != 0.0f || c[1][3] != 0.0f || c[2][3] != 0.0f;
+    if (!depth_varies) return false;
+    const float s = g_stereo_sep.load(std::memory_order_relaxed);
+    if (c[0][3] == 0.0f && c[1][3] == 0.0f && std::fabs(c[3][3]) > 100.0f) {
+        // The backdrop: drawn at P.z = 0, at clip.w = c75.w. clip.x += s * w,
+        // the shift at infinity, whatever that depth is.
+        for (float* r : c) r[0] += s * r[3];
+        backdrop = true;
+        return true;
+    }
+    const float conv = g_stereo_conv.load(std::memory_order_relaxed);
+    for (float* r : c) r[0] += s * r[3];
+    c[3][0] -= s * conv;
+    return true;
+}
+
 
 // Open the frame's command list. Called lazily by the first draw of a frame
 // rather than at the previous Swap, so a frame in which the game draws nothing
@@ -4523,14 +4695,39 @@ bool BeginFrame() {
     };
     g_cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, to_write, 2);
     g_cmd->setFramebuffer(g_framebuffer.get());
+    // The right eye, recorded alongside (see g_stereo_want). Decided per frame,
+    // so the setting takes effect at the next frame.
+    g_frame_stereo = g_stereo_want.load(std::memory_order_relaxed) && EnsureStereoTargets();
+    g_seg_world = false;
+    g_seg_composite = false;
+    if (g_frame_stereo) {
+        g_cmd_r->begin();
+        const plume::RenderTextureBarrier to_write_r[] = {
+            plume::RenderTextureBarrier(g_color_r.get(), plume::RenderTextureLayout::COLOR_WRITE),
+            plume::RenderTextureBarrier(g_depth_r.get(), plume::RenderTextureLayout::DEPTH_WRITE),
+        };
+        g_cmd_r->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, to_write_r, 2);
+        g_cmd_r->setFramebuffer(g_framebuffer_r.get());
+    }
+    const auto prime = [](plume::RenderCommandList* cmd) {
+        cmd->clearColor(0, plume::RenderColor(kClearR, kClearG, kClearB, 1.0f));
+        cmd->clearDepthStencil();
+    };
     if (!g_persist || !g_target_primed) {
-        g_cmd->clearColor(0, plume::RenderColor(kClearR, kClearG, kClearB, 1.0f));
-        g_cmd->clearDepthStencil();
+        prime(g_cmd.get());
+        if (g_frame_stereo) prime(g_cmd_r.get());
         g_target_primed = true;
+        g_stereo_primed = g_frame_stereo;
         g_clear_pending = 0;
-    } else if (g_clear_pending != 0) {
-        ApplyGuestClear(g_clear_pending);
-        g_clear_pending = 0;
+    } else {
+        if (g_frame_stereo && !g_stereo_primed) {
+            prime(g_cmd_r.get());
+            g_stereo_primed = true;
+        }
+        if (g_clear_pending != 0) {
+            ApplyGuestClear(g_clear_pending);
+            g_clear_pending = 0;
+        }
     }
     g_frame_open = true;
     g_frame_draws = 0;
@@ -4771,6 +4968,9 @@ void DrawIntoFrame(Combo& c, const Created& s, uint32_t start_vertex, uint32_t v
     std::vector<std::unique_ptr<plume::RenderBuffer>> vbs;
     std::vector<plume::RenderVertexBufferView> views;
     uint32_t first_src_ea = 0;
+    // The right eye: the draw's farthest view depth (POSITION.z), to keep a
+    // draw that lies wholly nearer than the window's surface on it.
+    float max_depth = 1e30f;
     for (uint32_t sl = 0; sl < c.slots.size(); ++sl) {
         std::vector<uint8_t> bytes;
         uint32_t src_ea = 0;
@@ -4791,6 +4991,21 @@ void DrawIntoFrame(Combo& c, const Created& s, uint32_t start_vertex, uint32_t v
             }
             ++g_frame_skipped;
             return;
+        }
+        if (g_frame_stereo) {
+            for (const auto& a : c.attributes) {
+                if (a.usage != 0 || a.usage_index != 0 || a.format != 57 ||
+                    a.fetch_const != c.slot_consts[sl]) {
+                    continue;
+                }
+                const uint32_t stride = c.slots[sl].stride;
+                max_depth = -1e30f;
+                for (size_t at = size_t(a.offset) + 8; at + 4 <= bytes.size(); at += stride) {
+                    float z;
+                    std::memcpy(&z, bytes.data() + at, sizeof(z));
+                    max_depth = std::max(max_depth, z);
+                }
+            }
         }
         if (sl == 0) {
             first_src_ea = src_ea;
@@ -4958,12 +5173,38 @@ void DrawIntoFrame(Combo& c, const Created& s, uint32_t start_vertex, uint32_t v
         // them since this frame's last upload; the SHARED block carries this
         // draw's own bindless indices, so it is per draw.
         cb_ok = true;
-        if (g_cb_gen != g_const_gen || !g_cb_vs || !g_cb_ps) {
+        if (g_cb_gen != g_const_gen || !g_cb_vs || !g_cb_ps ||
+            (g_frame_stereo && g_cb_vs_r_shifted && !g_cb_vs_r)) {
             cb_ok = upload_constants(g_vs_constants, sizeof(g_vs_constants), g_cb_vs) &&
                     upload_constants(g_ps_constants, sizeof(g_ps_constants), g_cb_ps);
+            g_cb_vs_r_shifted = false;
+            g_cb_vs_r = UploadSpan();
+            if (cb_ok && g_frame_stereo) {
+                // The right eye's copy, with its projection moved.
+                static float right[kConstRegisters][4];
+                std::memcpy(right, g_vs_constants, sizeof(right));
+                g_cb_vs_r_shifted = StereoMatrix(right, g_cb_vs_r_backdrop);
+                if (g_cb_vs_r_shifted) {
+                    cb_ok = upload_constants(right, sizeof(right), g_cb_vs_r);
+                }
+            }
             g_cb_gen = cb_ok ? g_const_gen : UINT32_MAX;
         }
         cb_ok = cb_ok && upload_constants(shared, sizeof(shared), shared_cb);
+    }
+    // The right eye samples its own copy of the resolved scene.
+    UploadSpan shared_cb_r = shared_cb;
+    bool composite = false;
+    if (cb_ok && g_frame_stereo && !g_mirror_swizzle.empty()) {
+        uint32_t shared_r[64][4];
+        std::memcpy(shared_r, shared, sizeof(shared_r));
+        for (uint32_t s_i = 0; s_i < 8; ++s_i) {
+            uint32_t& slot = shared_r[s_i / 4][s_i % 4];
+            if (g_mirror_swizzle.count(slot) == 0) continue;
+            composite = true;
+            if (const uint32_t right = RightMirrorSlot(slot); right != UINT32_MAX) slot = right;
+        }
+        if (composite) cb_ok = upload_constants(shared_r, sizeof(shared_r), shared_cb_r);
     }
     if (!cb_ok) {
         REXLOG_WARN("plume: could not upload the shader constant buffers");
@@ -4980,45 +5221,70 @@ void DrawIntoFrame(Combo& c, const Created& s, uint32_t start_vertex, uint32_t v
     ++g_frame_draws;
     {
     ProfMs prof_cmd(g_ms_p_cmd);
+    // Once for the frame target, and again for the right eye with its own
+    // vertex constants when stereo is on.
+    const auto record = [&](plume::RenderCommandList* cmd, const UploadSpan& cb_vs,
+                            const UploadSpan& shared_cb) {
     Step("setPipeline");
-    g_cmd->setPipeline(c.pipeline.get());
+    cmd->setPipeline(c.pipeline.get());
     Step("setGraphicsPipelineLayout");
-    g_cmd->setGraphicsPipelineLayout(g_pipeline_layout.get());
+    cmd->setGraphicsPipelineLayout(g_pipeline_layout.get());
     // Constant-buffer binding order matches how the layout was built: b0, b1,
     // b2. On SPIRV they go by device address through the push-constant block
     // (see the layout build for why); on DXIL they are root descriptors.
     if (g_shader_format == plume::RenderShaderFormat::SPIRV) {
         Step("setGraphicsPushConstants (3 CBV addresses)");
         const uint64_t addrs[3] = {
-            g_cb_vs.buffer->getDeviceAddress() + g_cb_vs.offset,
+            cb_vs.buffer->getDeviceAddress() + cb_vs.offset,
             g_cb_ps.buffer->getDeviceAddress() + g_cb_ps.offset,
             shared_cb.buffer->getDeviceAddress() + shared_cb.offset,
         };
-        g_cmd->setGraphicsPushConstants(0, addrs, 0, sizeof(addrs));
+        cmd->setGraphicsPushConstants(0, addrs, 0, sizeof(addrs));
     } else {
         Step("setGraphicsRootDescriptor x3");
-        g_cmd->setGraphicsRootDescriptor(g_cb_vs.buffer->at(g_cb_vs.offset), 0);
-        g_cmd->setGraphicsRootDescriptor(g_cb_ps.buffer->at(g_cb_ps.offset), 1);
-        g_cmd->setGraphicsRootDescriptor(shared_cb.buffer->at(shared_cb.offset), 2);
+        cmd->setGraphicsRootDescriptor(cb_vs.buffer->at(cb_vs.offset), 0);
+        cmd->setGraphicsRootDescriptor(g_cb_ps.buffer->at(g_cb_ps.offset), 1);
+        cmd->setGraphicsRootDescriptor(shared_cb.buffer->at(shared_cb.offset), 2);
     }
     Step("setGraphicsDescriptorSet x2");
-    g_cmd->setGraphicsDescriptorSet(g_texture_set.get(), 0);   // space0 Texture2D
-    g_cmd->setGraphicsDescriptorSet(g_sampler_set.get(), 3);   // space3 SamplerState
+    cmd->setGraphicsDescriptorSet(g_texture_set.get(), 0);   // space0 Texture2D
+    cmd->setGraphicsDescriptorSet(g_sampler_set.get(), 3);   // space3 SamplerState
     Step("setViewports/setScissors");
-    g_cmd->setViewports(&viewport, 1);
-    g_cmd->setScissors(&scissor, 1);
+    cmd->setViewports(&viewport, 1);
+    cmd->setScissors(&scissor, 1);
     Step("setVertexBuffers");
-    g_cmd->setVertexBuffers(0, views.data(), uint32_t(views.size()), c.slots.data());
+    cmd->setVertexBuffers(0, views.data(), uint32_t(views.size()), c.slots.data());
     if (is_direct) {
         Step("drawInstanced");
-        g_cmd->drawInstanced(vertex_count, 1, 0, 0);
+        cmd->drawInstanced(vertex_count, 1, 0, 0);
     } else {
         const plume::RenderIndexBufferView ibv(
             ib->at(0), index_count * uint32_t(sizeof(uint16_t)), plume::RenderFormat::R16_UINT);
         Step("setIndexBuffer");
-        g_cmd->setIndexBuffer(&ibv);
+        cmd->setIndexBuffer(&ibv);
         Step("drawIndexedInstanced");
-        g_cmd->drawIndexedInstanced(index_count, 1, 0, 0, 0);
+        cmd->drawIndexedInstanced(index_count, 1, 0, 0, 0);
+    }
+    };
+    record(g_cmd.get(), g_cb_vs, shared_cb);
+    if (g_frame_stereo) {
+        // Which projection the right eye draws this with (see g_stereo_want):
+        // the backdrop goes to infinity only behind a 3D scene, before its
+        // world and not in the HUD pass, which draws its sprites with the
+        // same matrix; a world draw wholly nearer than the window's surface
+        // (the race's minimap, drawn as polygons just in front of the eye)
+        // stays on it.
+        if (composite) g_seg_composite = true;
+        bool shift = false;
+        if (g_cb_vs_r_shifted) {
+            if (g_cb_vs_r_backdrop) {
+                shift = !g_seg_world && !g_seg_composite && SceneIs3D();
+            } else {
+                g_seg_world = true;
+                shift = max_depth >= g_stereo_conv.load(std::memory_order_relaxed);
+            }
+        }
+        record(g_cmd_r.get(), shift ? g_cb_vs_r : g_cb_vs, shared_cb_r);
     }
     }
 
@@ -5270,15 +5536,44 @@ void EndFrame(bool present) {
     }
     g_cmd->end();
 
-    const plume::RenderCommandList* lists[] = {g_cmd.get()};
+    // The right eye ends ready to be copied, like the frame target.
+    g_closed_stereo = g_frame_stereo;
+    if (g_frame_stereo) {
+        const bool mirror_r = refresh_mirror && g_resolve_mirror_r != nullptr;
+        std::vector<plume::RenderTextureBarrier> to_copy_r;
+        to_copy_r.emplace_back(g_color_r.get(), plume::RenderTextureLayout::COPY_SOURCE);
+        if (mirror_r) {
+            to_copy_r.emplace_back(g_resolve_mirror_r.get(), plume::RenderTextureLayout::COPY_DEST);
+        }
+        g_cmd_r->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, to_copy_r.data(),
+                          uint32_t(to_copy_r.size()));
+        if (mirror_r) {
+            g_cmd_r->copyTexture(g_resolve_mirror_r.get(), g_color_r.get());
+            const plume::RenderTextureBarrier to_read(g_resolve_mirror_r.get(),
+                                                      plume::RenderTextureLayout::SHADER_READ);
+            g_cmd_r->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_read, 1);
+        }
+        if (capture_now && g_readback_r != nullptr) {
+            g_cmd_r->copyTextureRegion(
+                plume::RenderTextureCopyLocation::PlacedFootprint(g_readback_r.get(),
+                                                                  kRenderTargetFormat, g_rt_w,
+                                                                  g_rt_h, 1, g_rt_w),
+                plume::RenderTextureCopyLocation::Subresource(g_color_r.get()));
+        }
+        g_cmd_r->end();
+        g_frame_stereo = false;
+    }
+
+    const plume::RenderCommandList* lists[] = {g_cmd.get(), g_cmd_r.get()};
+    const uint32_t list_count = g_closed_stereo ? 2u : 1u;
     if (backbuffer != nullptr) {
         // The submit that writes the backbuffer must wait for its acquisition
         // and announce its completion for the present to wait on.
         plume::RenderCommandSemaphore* waits[] = {g_acquire_sem.get()};
         plume::RenderCommandSemaphore* signals[] = {g_render_sem.get()};
-        g_queue->executeCommandLists(lists, 1, waits, 1, signals, 1, g_fence.get());
+        g_queue->executeCommandLists(lists, list_count, waits, 1, signals, 1, g_fence.get());
     } else {
-        g_queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, g_fence.get());
+        g_queue->executeCommandLists(lists, list_count, nullptr, 0, nullptr, 0, g_fence.get());
     }
     g_fence_pending = true;
 
@@ -5300,6 +5595,7 @@ void EndFrame(bool present) {
         // below means "the frame that is no longer in flight", which is what
         // makes the frees and the arena rewind safe.
         std::swap(g_cmd, g_cmd_alt);
+        std::swap(g_cmd_r, g_cmd_r_alt);   // null until stereo is first wanted
         std::swap(g_fence, g_fence_alt);
         // The pending flags travel WITH their fences, or the next wait asks the
         // wrong one whether it has anything to wait for.
@@ -5370,6 +5666,14 @@ void EndFrame(bool present) {
         if (WriteBmp(path, pixels, g_rt_w, g_rt_h)) {
             REXLOG_WARN("plume: captured frame {} ({}x{}) to {}", g_frame_index, g_rt_w, g_rt_h,
                         path);
+        }
+        if (g_closed_stereo && g_readback_r != nullptr) {
+            if (const auto* right = static_cast<const uint8_t*>(g_readback_r->map())) {
+                std::snprintf(path, sizeof(path), "%s/frame_%06u_right.bmp", g_capture_dir,
+                              g_frame_index);
+                WriteBmp(path, right, g_rt_w, g_rt_h);
+                g_readback_r->unmap();
+            }
         }
         ++g_capture_written;
         g_capture_next = g_frame_index + g_capture_every;
@@ -6812,6 +7116,144 @@ void OnGpuCacheInvalidate(uint32_t base_addr, uint32_t size) {
 
 // D3DDevice_Swap: the guest says the picture is finished. This is the ONE
 // place a frame goes on the screen.
+#if DAYTONA_VISIONOS
+// The side-by-side stereo frame: both eyes copied into one image, left eye in
+// the left half, that MoltenVK hands over as an MTLTexture (VK_EXT_metal_objects)
+// for dt_vision to show. Plain Vulkan: plume has no sRGB BGRA format, and the
+// image is sRGB so that RealityKit decodes the game's sRGB-encoded bytes into
+// its linear blending and the colours come out as the flat window shows them.
+struct StereoImage {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    void* texture = nullptr;   // id<MTLTexture>, owned by the image
+} g_stereo_image;
+
+bool EnsureStereoImage() {
+    if (g_stereo_image.texture != nullptr) return true;
+    auto* device = static_cast<plume::VulkanDevice*>(g_device.get());
+    const auto export_objects = reinterpret_cast<PFN_vkExportMetalObjectsEXT>(
+        vkGetDeviceProcAddr(device->vk, "vkExportMetalObjectsEXT"));
+    if (export_objects == nullptr) {
+        REXLOG_WARN("plume: stereo -- MoltenVK cannot export to Metal; 3D is off");
+        return false;
+    }
+    VkExportMetalObjectCreateInfoEXT exportable{};
+    exportable.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+    exportable.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT;
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.pNext = &exportable;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_B8G8R8A8_SRGB;
+    info.extent = {g_rt_w * 2, g_rt_h, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo alloc{};
+    alloc.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (vmaCreateImage(device->allocator, &info, &alloc, &g_stereo_image.image,
+                       &g_stereo_image.allocation, nullptr) != VK_SUCCESS) {
+        REXLOG_WARN("plume: stereo -- could not create the side-by-side image; 3D is off");
+        return false;
+    }
+    VkExportMetalTextureInfoEXT texture{};
+    texture.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT;
+    texture.image = g_stereo_image.image;
+    texture.plane = VK_IMAGE_ASPECT_PLANE_0_BIT;
+    VkExportMetalObjectsInfoEXT objects{};
+    objects.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
+    objects.pNext = &texture;
+    export_objects(device->vk, &objects);
+    g_stereo_image.texture = (void*)texture.mtlTexture;
+    if (g_stereo_image.texture == nullptr) {
+        REXLOG_WARN("plume: stereo -- MoltenVK did not export the side-by-side image; 3D is off");
+        vmaDestroyImage(device->allocator, g_stereo_image.image, g_stereo_image.allocation);
+        g_stereo_image = StereoImage();
+        return false;
+    }
+    REXLOG_WARN("plume: stereo -- side-by-side frame {}x{}", g_rt_w * 2, g_rt_h);
+    return true;
+}
+
+// At the guest's Swap, after the frame is presented: show it in stereo, or put
+// the flat window back. The copy is waited for here (the image is reused next
+// frame); dt_vision copies it again before this returns.
+void StereoPresent() {
+    // The settings overlay is drawn on the flat window, under the stereo layer.
+    const bool overlay = g_imgui_drawer != nullptr && g_imgui_drawer->HasDialogs();
+    const bool show = g_closed_stereo && g_stereo_want.load(std::memory_order_relaxed) &&
+                      !overlay && g_color_r != nullptr && !g_stereo_failed;
+    if (!show) {
+        if (g_stereo_shown) {
+            dt_vision::HideStereo();
+            g_stereo_shown = false;
+        }
+        return;
+    }
+    if (!EnsureStereoImage()) {
+        g_stereo_failed = true;
+        g_stereo_want.store(false);
+        return;
+    }
+    g_upload_cmd->begin();
+    const plume::RenderTextureBarrier to_copy[] = {
+        plume::RenderTextureBarrier(g_color_target.get(), plume::RenderTextureLayout::COPY_SOURCE),
+        plume::RenderTextureBarrier(g_color_r.get(), plume::RenderTextureLayout::COPY_SOURCE),
+    };
+    g_upload_cmd->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, to_copy, 2);
+    const VkCommandBuffer cmd = static_cast<plume::VulkanCommandList*>(g_upload_cmd.get())->vk;
+    // Everything the frame's own submissions wrote, before the copies read it
+    // (a target already in COPY_SOURCE gets no barrier from plume).
+    VkMemoryBarrier written{};
+    written.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    written.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkImageMemoryBarrier to_dst{};
+    to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_dst.srcAccessMask = 0;
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = g_stereo_image.image;
+    to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &written, 0, nullptr, 1, &to_dst);
+    const auto copy_eye = [&](plume::RenderTexture* eye, uint32_t x) {
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstOffset = {int32_t(x), 0, 0};
+        region.extent = {g_rt_w, g_rt_h, 1};
+        vkCmdCopyImage(cmd, static_cast<plume::VulkanTexture*>(eye)->vk,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_stereo_image.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    };
+    copy_eye(g_color_target.get(), 0);
+    copy_eye(g_color_r.get(), g_rt_w);
+    VkImageMemoryBarrier to_general = to_dst;
+    to_general.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_general.dstAccessMask = 0;
+    to_general.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_general.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &to_general);
+    g_upload_cmd->end();
+    const plume::RenderCommandList* lists[] = {g_upload_cmd.get()};
+    g_queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, g_upload_fence.get());
+    g_queue->waitForCommandFence(g_upload_fence.get());
+    dt_vision::PresentStereo(g_stereo_image.texture, g_rt_w * 2, g_rt_h);
+    g_stereo_shown = true;
+}
+#endif
+
 void OnFrameEnd() {
     if (!Enabled() || !g_init_ok) return;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -6823,6 +7265,18 @@ void OnFrameEnd() {
         // not: present the target as it stands.
         PresentTarget();
     }
+#if DAYTONA_VISIONOS
+    StereoPresent();
+#endif
+}
+
+void SetStereo(bool enabled, int depth, float convergence) {
+    const bool on = enabled || g_stereo_env;
+    g_stereo_want.store(on && !g_stereo_failed, std::memory_order_relaxed);
+    // Depth 0..100: 100 moves the far distance 5% of the picture's width.
+    g_stereo_sep.store(2.0f * 0.05f * float(std::clamp(depth, 0, 100)) / 100.0f,
+                       std::memory_order_relaxed);
+    g_stereo_conv.store(std::max(convergence, 0.0f), std::memory_order_relaxed);
 }
 
 void Dump(const char* reason) {
