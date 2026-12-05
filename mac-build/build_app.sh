@@ -17,6 +17,12 @@ BUILD="${BUILD:-$PROJ/daytona_recomp/out/build/mac-arm64-release}"
 SDK="${SDK:-$PROJ/daytona_recomp/thirdparty/rexglue-sdk}"
 ASSETS_SRC="${ASSETS_SRC:-$PROJ/daytona_recomp/extracted}"
 APP="${APP:-$PROJ/Daytona.app}"
+# The rounded macOS icon scripts/capture_title.sh makes from the title screen;
+# without it, the small .ico.
+HERE_ICON="$(cd "$(dirname "$0")/.." && pwd)/src/icon/icon_mac.png"
+if [ -z "${ICON_SRC:-}" ] && [ -f "$HERE_ICON" ]; then
+  ICON_SRC="$HERE_ICON"
+fi
 ICON_SRC="${ICON_SRC:-$PROJ/daytona_recomp/src/daytona.ico}"
 VER="${VER:-1.1.10}"
 C="$APP/Contents"
@@ -75,7 +81,7 @@ if sips -s format png "$ICON_SRC" --out "$WORK/base.png" >/dev/null 2>&1; then
   iconutil -c icns "$ICONSET" -o "$C/Resources/AppIcon.icns" 2>/dev/null \
     && echo "  icon ok" || echo "  icon build failed (non-fatal)"
 else
-  echo "  could not read .ico (non-fatal, generic icon)"
+  echo "  could not read $ICON_SRC (non-fatal, generic icon)"
 fi
 rm -rf "$WORK"
 

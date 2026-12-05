@@ -217,6 +217,8 @@ shaders/                native-renderer shader sources
 scripts/regen.sh        codegen driver
 scripts/extract_game.py STFS package extractor (extract_game.bat wraps it on Windows)
 scripts/gen_third_party_notices.sh  regenerates THIRD-PARTY-NOTICES.txt from the submodules
+scripts/capture_title.sh  hi-res title-screen screenshot (Mac build, headless) and the app icons
+                        made from it (scripts/title_icon.swift -> src/icon/, src/daytona.ico)
 dist/                   files that ship in a bundle: RUN.release.txt, run.sh (Deck launcher)
 mac-build/build_app.sh  assembles Daytona.app from the mac-arm64 build
 ios-build/              build_ios_app.sh assembles Daytona.app for iPhone / iPad / Apple Vision Pro / Simulators

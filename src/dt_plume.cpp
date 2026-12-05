@@ -619,6 +619,26 @@ FILE* g_meshdump_file = nullptr;
 uint32_t g_meshdump_written = 0;
 bool g_meshdump_want_bmp = false;
 
+// Hi-res frame capture, for the app icon and store art (scripts/
+// capture_title.sh drives it). DT_CAPTURE_SCALE=<n> (1..8) draws every frame
+// into a render target n times the game's 1280 x 720: each draw's viewport
+// covers the whole target and the shaders place everything relative to it, so
+// the picture is the same one, at n times the pixels. What reads the frame
+// back for the guest still gets 1280 x 720 (every n-th pixel). The present
+// blit samples the target by UV, so the window shows it as usual.
+// DT_CAPTURE_DIR=<dir> then writes closed frames to <dir>/frame_NNNNNN.bmp
+// at the full size: from frame DT_CAPTURE_FROM (default 0), one every
+// DT_CAPTURE_EVERY (default 10), DT_CAPTURE_COUNT of them (default 30).
+uint32_t g_rt_scale = 1;
+uint32_t g_rt_w = 1280;   // the frame target: kFrameW x g_rt_scale (set in Init)
+uint32_t g_rt_h = 720;
+const char* g_capture_dir = nullptr;
+uint32_t g_capture_next = 0;
+uint32_t g_capture_every = 10;
+uint32_t g_capture_count = 30;
+uint32_t g_capture_written = 0;
+std::vector<uint8_t> g_frame_small;   // the 1280 x 720 view of a scaled frame
+
 constexpr uint32_t kMaxDecls = 8;
 struct DeclBind {
     uint32_t ea = 0;
@@ -991,6 +1011,28 @@ bool Init() {
     // The console's backbuffer persists across a present, so ours does too, and
     // only the guest's clear clears it. DT_PLUME_PERSIST=0 goes back to
     // clearing at the top of every frame, which is the A/B for this.
+    if (const char* p = std::getenv("DT_CAPTURE_SCALE")) {
+        g_rt_scale = std::clamp(uint32_t(std::atoi(p)), 1u, 8u);
+    }
+    g_rt_w = 1280 * g_rt_scale;
+    g_rt_h = 720 * g_rt_scale;
+    if (const char* p = std::getenv("DT_CAPTURE_DIR"); p != nullptr && p[0] != '\0') {
+        g_capture_dir = p;
+        if (const char* v = std::getenv("DT_CAPTURE_FROM")) g_capture_next = std::atoi(v);
+        if (const char* v = std::getenv("DT_CAPTURE_EVERY")) {
+            g_capture_every = std::max(1, std::atoi(v));
+        }
+        if (const char* v = std::getenv("DT_CAPTURE_COUNT")) g_capture_count = std::atoi(v);
+    }
+    if (g_rt_scale != 1 || g_capture_dir != nullptr) {
+        REXLOG_WARN("plume: capture -- frames drawn at {}x{} ({}x){}", g_rt_w, g_rt_h, g_rt_scale,
+                    g_capture_dir != nullptr
+                        ? fmt::format(", {} written to {} from frame {}, one every {}",
+                                      g_capture_count, g_capture_dir, g_capture_next,
+                                      g_capture_every)
+                        : std::string());
+    }
+
     if (const char* p = std::getenv("DT_PLUME_PERSIST")) g_persist = std::atoi(p) != 0;
     if (const char* p = std::getenv("DT_PLUME_TEXPROBE")) g_texprobe = std::atoi(p) != 0;
     if (const char* p = std::getenv("DT_PLUME_TEXCAP")) {
@@ -4230,11 +4272,11 @@ bool EnsureOffscreen() {
     }
 
     g_color_target = g_device->createTexture(
-        plume::RenderTextureDesc::ColorTarget(kFrameW, kFrameH, kRenderTargetFormat));
+        plume::RenderTextureDesc::ColorTarget(g_rt_w, g_rt_h, kRenderTargetFormat));
     // The pixel shaders write SV_Depth, so the pipelines were compiled against a
     // depth target; the framebuffer must supply one or the draw is invalid.
     g_depth_target = g_device->createTexture(
-        plume::RenderTextureDesc::DepthTarget(kFrameW, kFrameH, kDepthTargetFormat));
+        plume::RenderTextureDesc::DepthTarget(g_rt_w, g_rt_h, kDepthTargetFormat));
     if (g_color_target == nullptr || g_depth_target == nullptr) {
         REXLOG_WARN("plume: offscreen targets failed -- color={} depth={}",
                     g_color_target != nullptr, g_depth_target != nullptr);
@@ -4247,7 +4289,7 @@ bool EnsureOffscreen() {
     // still correct, only slower.
     if (g_gpuloop) {
         g_resolve_mirror = g_device->createTexture(
-            plume::RenderTextureDesc::Texture2D(kFrameW, kFrameH, 1, kRenderTargetFormat));
+            plume::RenderTextureDesc::Texture2D(g_rt_w, g_rt_h, 1, kRenderTargetFormat));
         if (g_resolve_mirror == nullptr) {
             REXLOG_WARN("plume: resolve mirror failed -- resolve destinations will re-upload");
         }
@@ -4266,7 +4308,7 @@ bool EnsureOffscreen() {
     // need a padded pitch here and an unpadding read below.
     static_assert((kFrameW * 4) % 256 == 0, "frame width needs a padded readback pitch");
     g_readback = g_device->createBuffer(
-        plume::RenderBufferDesc::ReadbackBuffer(uint64_t(kFrameW) * kFrameH * 4));
+        plume::RenderBufferDesc::ReadbackBuffer(uint64_t(g_rt_w) * g_rt_h * 4));
     if (g_readback == nullptr) {
         REXLOG_WARN("plume: readback buffer failed");
         return false;
@@ -4366,7 +4408,7 @@ bool EnsureOffscreen() {
 
     g_offscreen = OffscreenState::kReady;
     REXLOG_WARN("plume: frame target ready -- {}x{} format {} + depth, readback, {}",
-                kFrameW, kFrameH, static_cast<uint32_t>(kRenderTargetFormat),
+                g_rt_w, g_rt_h, static_cast<uint32_t>(kRenderTargetFormat),
                 g_swapchain != nullptr ? "presenting to a window" : "headless");
     return true;
 }
@@ -4928,8 +4970,9 @@ void DrawIntoFrame(Combo& c, const Created& s, uint32_t start_vertex, uint32_t v
         return;
     }
 
-    const plume::RenderViewport viewport(0.0f, 0.0f, float(kFrameW), float(kFrameH));
-    const plume::RenderRect scissor(0, 0, int32_t(kFrameW), int32_t(kFrameH));
+    // g_rt_w x g_rt_h: the game's 1280 x 720, or a multiple of it for a capture.
+    const plume::RenderViewport viewport(0.0f, 0.0f, float(g_rt_w), float(g_rt_h));
+    const plume::RenderRect scissor(0, 0, int32_t(g_rt_w), int32_t(g_rt_h));
 
     // From here it is pure recording into the frame's already-open list. No
     // clear: the frame was cleared once in BeginFrame, and clearing per draw is
@@ -5055,6 +5098,31 @@ void PumpWindow() {
 // Everything else a resolve-EndFrame does it still does: the readback that
 // captures g_resolve_pixels for the guest, the mirror refresh, the fence wait,
 // the buffer and arena lifecycle. Only the acquire/copy/present is skipped.
+// A top-down 32-bit BMP of BGRA rows: no library, and exactly the bytes the
+// readback holds (kRenderTargetFormat is B8G8R8A8_UNORM).
+bool WriteBmp(const char* path, const uint8_t* bgra, uint32_t w, uint32_t h) {
+    FILE* f = std::fopen(path, "wb");
+    if (f == nullptr) return false;
+    const uint32_t image = w * h * 4;
+    const uint32_t offset = 14 + 40;
+    uint8_t header[54] = {};
+    header[0] = 'B'; header[1] = 'M';
+    auto put32 = [&](uint32_t at, uint32_t v) {
+        header[at] = uint8_t(v); header[at + 1] = uint8_t(v >> 8);
+        header[at + 2] = uint8_t(v >> 16); header[at + 3] = uint8_t(v >> 24);
+    };
+    put32(2, offset + image);
+    put32(10, offset);
+    put32(14, 40);
+    put32(18, w);
+    put32(22, uint32_t(-int32_t(h)));   // negative = top-down
+    header[26] = 1; header[28] = 32;    // 1 plane, 32 bpp
+    put32(34, image);
+    const bool ok = std::fwrite(header, 1, sizeof(header), f) == sizeof(header) &&
+                    std::fwrite(bgra, 1, image, f) == image;
+    return std::fclose(f) == 0 && ok;
+}
+
 void EndFrame(bool present) {
     if (!g_frame_open) return;
     ScopedMs timer(g_ms_endframe);
@@ -5137,8 +5205,14 @@ void EndFrame(bool present) {
     // since the CPU cannot read pixels the GPU has not drawn, that is what made
     // the per-frame GPU block unavoidable. With the writeback off, nothing
     // outside these diagnostics wants the frame CPU-side.
+    // Any closed frame: Daytona closes most of its frames with a resolve and
+    // shows them at the Swap from the target as it stands (PresentTarget), so
+    // EndFrame(true) alone would rarely see one.
+    const bool capture_now = g_capture_dir != nullptr && g_capture_written < g_capture_count &&
+        g_frame_index >= g_capture_next;
     const bool report = (g_capture_resolve && g_guest_writeback) || g_meshdump_want_bmp ||
-        g_frame_index <= kReportedFrames || (g_frame_index % kReportInterval) == 0;
+        capture_now || g_frame_index <= kReportedFrames ||
+        (g_frame_index % kReportInterval) == 0;
 
     // (The swapchain retry used to live here. It is in the guest Swap hook
     // instead -- see RetrySwapchain. Retrying from EndFrame only works while the
@@ -5191,7 +5265,7 @@ void EndFrame(bool present) {
     if (report) {
         g_cmd->copyTextureRegion(
             plume::RenderTextureCopyLocation::PlacedFootprint(g_readback.get(), kRenderTargetFormat,
-                                                              kFrameW, kFrameH, 1, kFrameW),
+                                                              g_rt_w, g_rt_h, 1, g_rt_w),
             plume::RenderTextureCopyLocation::Subresource(g_color_target.get()));
     }
     g_cmd->end();
@@ -5290,6 +5364,28 @@ void EndFrame(bool present) {
         return;
     }
 
+    if (capture_now) {
+        char path[1024];
+        std::snprintf(path, sizeof(path), "%s/frame_%06u.bmp", g_capture_dir, g_frame_index);
+        if (WriteBmp(path, pixels, g_rt_w, g_rt_h)) {
+            REXLOG_WARN("plume: captured frame {} ({}x{}) to {}", g_frame_index, g_rt_w, g_rt_h,
+                        path);
+        }
+        ++g_capture_written;
+        g_capture_next = g_frame_index + g_capture_every;
+    }
+    // Everything below reads a 1280 x 720 frame.
+    if (g_rt_scale != 1) {
+        g_frame_small.resize(size_t(kFrameW) * kFrameH * 4);
+        for (uint32_t y = 0; y < kFrameH; ++y) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(pixels) +
+                                  size_t(y) * g_rt_scale * g_rt_w;
+            uint32_t* dst = reinterpret_cast<uint32_t*>(g_frame_small.data()) + size_t(y) * kFrameW;
+            for (uint32_t x = 0; x < kFrameW; ++x) dst[x] = src[x * g_rt_scale];
+        }
+        pixels = g_frame_small.data();
+    }
+
     // The resolve path wants this frame's pixels CPU-side, to hand back to the
     // guest. Grabbed here because the readback is already mapped.
     if (g_capture_resolve && g_guest_writeback) {
@@ -5313,25 +5409,7 @@ void EndFrame(bool present) {
             path = mesh_bmp;
         }
         if (path != nullptr) {
-            if (FILE* f = std::fopen(path, "wb")) {
-                const uint32_t image = kFrameW * kFrameH * 4;
-                const uint32_t offset = 14 + 40;
-                uint8_t header[54] = {};
-                header[0] = 'B'; header[1] = 'M';
-                auto put32 = [&](uint32_t at, uint32_t v) {
-                    header[at] = uint8_t(v); header[at + 1] = uint8_t(v >> 8);
-                    header[at + 2] = uint8_t(v >> 16); header[at + 3] = uint8_t(v >> 24);
-                };
-                put32(2, offset + image);
-                put32(10, offset);
-                put32(14, 40);
-                put32(18, kFrameW);
-                put32(22, uint32_t(-int32_t(kFrameH)));   // negative = top-down
-                header[26] = 1; header[28] = 32;          // 1 plane, 32 bpp
-                put32(34, image);
-                std::fwrite(header, 1, sizeof(header), f);
-                std::fwrite(pixels, 1, image, f);
-                std::fclose(f);
+            if (WriteBmp(path, pixels, kFrameW, kFrameH)) {
                 REXLOG_WARN("plume: wrote frame {} to {}", g_frame_index, path);
             }
         }

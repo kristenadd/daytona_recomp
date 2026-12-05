@@ -23,13 +23,15 @@ The licence does NOT cover, and this project does not grant any rights to:
     and it is neither distributed here nor licensed by this project. The release
     bundles contain it in compiled form, which is why they are offered only to
     people who own the game, and why nothing in them is covered by the licence.
-  * **`src/daytona.ico`** — the application icon, taken from the game's own
-    artwork and included for identification purposes only. `CMakeLists.txt`
-    embeds it in `daytona.exe` via `src/daytona.rc.in`, and `mac-build/build_app.sh`
-    turns it into the `.app` icon, so every build carries it. It is inside
-    `src/`, but it is **not** licensed by this project; if you fork this
-    repository for anything beyond building the port for yourself, replace it
-    with your own mark.
+  * **`src/daytona.ico` and `src/icon/`** — the application icon, made from the
+    game's title screen (`scripts/capture_title.sh`) and included for
+    identification purposes only. `CMakeLists.txt` embeds the `.ico` in
+    `daytona.exe` via `src/daytona.rc.in`; `mac-build/build_app.sh` and
+    `ios-build/build_ios_app.sh` make the Mac, iPhone / iPad and Apple Vision
+    Pro icons from `src/icon/`, so every build carries it. It is inside `src/`,
+    but it is **not** licensed by this project; if you fork this repository for
+    anything beyond building the port for yourself, replace it with your own
+    mark.
 
 ## Third-party components
 

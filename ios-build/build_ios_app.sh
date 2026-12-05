@@ -81,19 +81,29 @@ else
 fi
 
 echo "[5/7] icon"
+# src/icon/ holds the icons scripts/capture_title.sh makes from the title
+# screen; without them, the small src/daytona.ico.
+ICONS="$ROOT/src/icon"
 WORK="$(mktemp -d)"
 if [ "$VISION" = 1 ]; then
   # visionOS icons are layered image stacks compiled into Assets.car: the
-  # picture as the back layer, an empty front layer (two layers at least).
-  if sips -s format png "$ROOT/src/daytona.ico" --out "$WORK/base.png" >/dev/null 2>&1; then
+  # bands as the back layer, the logo as the front one, which floats above it.
+  STACK="$WORK/Assets.xcassets/AppIcon.solidimagestack"
+  if [ -f "$ICONS/icon_back.png" ] && [ -f "$ICONS/icon_front.png" ]; then
+    python3 -I "$ROOT/ios-build/make_vision_icon.py" "$WORK/Assets.xcassets" "$ICONS/icon_front.png"
+    cp "$ICONS/icon_back.png" "$STACK/Back.solidimagestacklayer/Content.imageset/back.png"
+  elif sips -s format png "$ROOT/src/daytona.ico" --out "$WORK/base.png" >/dev/null 2>&1; then
     python3 -I "$ROOT/ios-build/make_vision_icon.py" "$WORK/Assets.xcassets"
     sips -z 1024 1024 "$WORK/base.png" \
-      --out "$WORK/Assets.xcassets/AppIcon.solidimagestack/Back.solidimagestacklayer/Content.imageset/back.png" >/dev/null
+      --out "$STACK/Back.solidimagestacklayer/Content.imageset/back.png" >/dev/null
+  fi
+  if [ -d "$STACK" ]; then
     xcrun actool "$WORK/Assets.xcassets" --compile "$APP" --platform "$PLATFORM" \
       --minimum-deployment-target "$MIN_OS" --target-device vision --app-icon AppIcon \
       --output-partial-info-plist "$WORK/icon.plist" >/dev/null
   fi
-elif sips -s format png "$ROOT/src/daytona.ico" --out "$WORK/base.png" >/dev/null 2>&1; then
+elif [ -f "$ICONS/icon.png" ] && cp "$ICONS/icon.png" "$WORK/base.png" \
+     || sips -s format png "$ROOT/src/daytona.ico" --out "$WORK/base.png" >/dev/null 2>&1; then
   sips -z 120 120 "$WORK/base.png" --out "$APP/AppIcon60x60@2x.png" >/dev/null
   sips -z 180 180 "$WORK/base.png" --out "$APP/AppIcon60x60@3x.png" >/dev/null
   sips -z 152 152 "$WORK/base.png" --out "$APP/AppIcon76x76@2x~ipad.png" >/dev/null

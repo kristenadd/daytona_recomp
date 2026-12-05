@@ -164,5 +164,24 @@ BUNDLE_ID=<your app id> PROFILE=~/path/to/visionOS.mobileprovision \
 The SDK writes its visionOS libraries to `thirdparty/rexglue-sdk/out/xrossim-arm64`
 / `out/xros-arm64`. Device signing is as for iOS: the profile should grant
 extended virtual addressing and the increased memory limit. The icon is a
-two-layer visionOS image stack made from `src/daytona.ico`
-(`ios-build/make_vision_icon.py`, compiled by `actool`).
+two-layer visionOS image stack: the title screen's rainbow stripes behind, its
+logo in front (`src/icon/icon_back.png` / `icon_front.png`, put together by
+`ios-build/make_vision_icon.py` and compiled by `actool`).
+
+## App icon
+
+`scripts/capture_title.sh` makes every platform's icon from the title screen.
+It runs the Mac build (`out/Daytona.app`) with no window, drawing each frame at
+4x (5120 x 2880, `DT_CAPTURE_SCALE`), saves a few seconds of the title screen,
+and keeps a frame where PRESS START BUTTON has blinked off:
+
+- `out/title/title.png`: that frame, full size
+- `src/icon/icon.png`: iPhone / iPad (square; the system rounds it)
+- `src/icon/icon_mac.png`: the Mac (`mac-build/build_app.sh` uses it)
+- `src/icon/icon_back.png`, `icon_front.png`: the Apple Vision Pro layers
+- `src/daytona.ico`: Windows
+
+The icon is the title screen's rainbow stripe, top and bottom, with the logo
+on white between them (the checkered bands are left out). To change the design, edit
+`scripts/title_icon.swift` and run the script again; `ICONS=0` makes only the
+screenshot.

@@ -26,3 +26,4 @@ core
 core.*
 __pycache__/
 *.pyc
+!src/icon/*.png

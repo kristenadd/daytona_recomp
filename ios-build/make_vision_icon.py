@@ -1,14 +1,15 @@
 """Write the skeleton of a visionOS app icon: an asset catalog holding
 AppIcon.solidimagestack with a Back layer (the picture, back.png, which the
-caller supplies) and an empty, transparent Front layer (visionOS icons need at
-least two layers).
+caller supplies) and a Front layer: the given PNG (the logo on transparent),
+or an empty, transparent one (visionOS icons need at least two layers).
 
-    python3 -I ios-build/make_vision_icon.py <out>/Assets.xcassets
+    python3 -I ios-build/make_vision_icon.py <out>/Assets.xcassets [front.png]
 
 build_ios_app.sh (vision-sim / vision-device) then compiles it with actool.
 """
 import json
 import os
+import shutil
 import struct
 import sys
 import zlib
@@ -34,7 +35,7 @@ def transparent_png(size):
             + chunk(b"IEND", b""))
 
 
-def main(catalog):
+def main(catalog, front=None):
     stack = os.path.join(catalog, "AppIcon.solidimagestack")
     write_json(os.path.join(catalog, "Contents.json"), {"info": INFO})
     write_json(os.path.join(stack, "Contents.json"), {
@@ -49,11 +50,15 @@ def main(catalog):
             "images": [{"filename": layer.lower() + ".png", "idiom": "vision", "scale": "2x"}],
             "info": INFO,
         })
-    with open(os.path.join(stack, "Front.solidimagestacklayer", "Content.imageset", "front.png"), "wb") as f:
-        f.write(transparent_png(SIZE))
+    front_png = os.path.join(stack, "Front.solidimagestacklayer", "Content.imageset", "front.png")
+    if front:
+        shutil.copyfile(front, front_png)
+    else:
+        with open(front_png, "wb") as f:
+            f.write(transparent_png(SIZE))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: make_vision_icon.py <Assets.xcassets>")
-    main(sys.argv[1])
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: make_vision_icon.py <Assets.xcassets> [front.png]")
+    main(*sys.argv[1:])
