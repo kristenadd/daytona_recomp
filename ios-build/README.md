@@ -98,6 +98,12 @@ and ticks when a control is pressed.
   an iPhone. The Simulator composites differently and never showed it.
 - The SDK's GPU plugin loader still `dlopen`s `librexgpu-plume.so` beside the
   executable, which iOS allows for a signed library inside the bundle.
+- **Picture quality** (the Graphics page, every platform): `render_scale`
+  draws the game at 0.75x to 2x its 1280 x 720 and scales it to the window
+  (above 1 is supersampling), and `msaa` (off / 2x / 4x) smooths polygon edges.
+  Both apply at the next launch. On an iPhone or iPad, 2x and 4x MSAA or a
+  scale above 1 cost GPU time; with 3D on Apple Vision Pro both eyes pay it.
+  `DT_MSAA=<n>` overrides the setting for a run.
 - **Settings** are a native screen (F4, Start+Select on a controller, or the
   gear at the top left of the touch controls' menu layout): the settings of
   the SDK's ImGui overlay, from the same list, shown with the system's own

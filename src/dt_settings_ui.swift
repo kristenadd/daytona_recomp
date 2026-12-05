@@ -163,6 +163,8 @@ enum SettingsText {
         "window_width": "Window Width",
         "window_height": "Window Height",
         "monitor": "Display",
+        "render_scale": "Render Scale",
+        "msaa": "Anti-Aliasing (MSAA)",
         "vision_3d": "3D",
         "vision_3d_depth": "Depth",
         "vision_3d_convergence": "Screen Distance",
@@ -176,6 +178,7 @@ enum SettingsText {
         "Input/Keybinds/System": "Shortcuts",
         "UI/Window": "Window",
         "Daytona": "3D",
+        "Graphics": "Graphics",
     ]
 
     static let categoryIcons: [String: String] = [
@@ -188,12 +191,13 @@ enum SettingsText {
         "Keybinds": "command",
         "UI/Window": "macwindow",
         "Daytona": "cube.transparent",
+        "Graphics": "sparkles",
         "GPU": "cpu",
         "Log": "doc.text",
     ]
 
     static func categoryOrder(_ category: String) -> Int {
-        let order = ["Daytona", "Audio", "Input", "Input/Keybinds/Controller",
+        let order = ["Graphics", "Daytona", "Audio", "Input", "Input/Keybinds/Controller",
                      "Input/Keybinds/System", "UI/Window"]
         return order.firstIndex(of: category) ?? order.count
     }
@@ -230,6 +234,21 @@ enum SettingsText {
         }
         guard !text.isEmpty else { return nil }
         return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
+    /// How a choice reads in its menu.
+    static func choice(_ value: String, of setting: Setting) -> String {
+        switch setting.name {
+        case "render_scale":
+            guard let scale = Double(value) else { return value }
+            let width = Int((1280 * scale / 64).rounded()) * 64
+            let pixels = "\(width) × \(width * 9 / 16)"
+            return scale == 1 ? "1× (\(pixels), the game's own)" : "\(value)× (\(pixels))"
+        case "msaa":
+            return value == "off" ? "Off" : value.replacingOccurrences(of: "x", with: "×")
+        default:
+            return value.isEmpty ? "Default" : value
+        }
     }
 
     static func number(_ value: Double, integer: Bool) -> String {
@@ -510,7 +529,7 @@ struct SettingRow: View {
         Picker(selection: Binding(get: { setting.value },
                                   set: { store.set(setting, $0) })) {
             ForEach(choices, id: \.self) { value in
-                Text(value.isEmpty ? "Default" : value).tag(value)
+                Text(SettingsText.choice(value, of: setting)).tag(value)
             }
         } label: {
             label

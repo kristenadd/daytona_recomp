@@ -49,9 +49,10 @@ bool InCategory(const std::string& cat, std::string_view prefix) {
 
 bool IsKeybindCategory(const std::string& cat) { return InCategory(cat, "Input/Keybinds"); }
 
-// The overlay's player-facing categories, and this port's own.
+// The overlay's player-facing categories, and this port's own (the 3D, and
+// the picture quality: dt_plume.cpp's render_scale and msaa).
 bool IsUserFacingCategory(const std::string& cat) {
-    for (std::string_view allow : {"Audio", "Input", "UI/Window", "Daytona"}) {
+    for (std::string_view allow : {"Audio", "Input", "UI/Window", "Daytona", "Graphics"}) {
         if (InCategory(cat, allow)) return true;
     }
     return false;

@@ -8,6 +8,7 @@
 #include "dt_guest_mem.h"
 #include "dt_shader_blobs.h"
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 
 #include <algorithm>
@@ -636,8 +637,8 @@ bool g_meshdump_want_bmp = false;
 // DT_CAPTURE_DIR=<dir> then writes closed frames to <dir>/frame_NNNNNN.bmp
 // at the full size: from frame DT_CAPTURE_FROM (default 0), one every
 // DT_CAPTURE_EVERY (default 10), DT_CAPTURE_COUNT of them (default 30).
-uint32_t g_rt_scale = 1;
-uint32_t g_rt_w = 1280;   // the frame target: kFrameW x g_rt_scale (set in Init)
+uint32_t g_rt_scale = 1;   // DT_CAPTURE_SCALE (whole multiples only)
+uint32_t g_rt_w = 1280;   // the frame target: kFrameW x the scale (set in Init)
 uint32_t g_rt_h = 720;
 const char* g_capture_dir = nullptr;
 uint32_t g_capture_next = 0;
@@ -1007,6 +1008,35 @@ bool Enabled() {
     return on;
 }
 
+// Picture quality: the player's settings (the Graphics page of the settings
+// screen, or daytona.ini). Both are read once, at Init: the targets and every
+// pipeline are made for them.
+//
+// render_scale draws the frame at that multiple of the game's 1280 x 720
+// (supersampling above 1): every draw's viewport covers the whole target, as
+// for DT_CAPTURE_SCALE, and the present blit samples it by UV into the window.
+// The widths are multiples of 64 pixels, which keeps the readback's rows
+// 256-byte aligned as D3D12 requires.
+//
+// msaa draws into a multisampled target (and depth); everything that reads
+// the frame -- the resolve mirror the HUD pass composites, the present blit,
+// the readback, the Apple Vision Pro side-by-side image -- reads a resolved
+// single-sample copy instead (g_color_resolved), made where EndFrame closes the
+// frame. Edges of polygons are smoothed; cut-out textures (trees, fences, the
+// crowd) are not.
+REXCVAR_DEFINE_STRING(render_scale, "1", "Graphics",
+                      "Render scale: the game draws at this multiple of 1280x720 and the picture "
+                      "is scaled to the window (above 1 smooths edges and fine detail; costs GPU)")
+    .allowed({"0.75", "1", "1.25", "1.5", "2"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(msaa, "off", "Graphics",
+                      "Multisample anti-aliasing: smooths the edges of polygons (2x or 4x "
+                      "samples per pixel)")
+    .allowed({"off", "2x", "4x"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+uint32_t g_msaa = 1;   // samples per pixel (EnsureOffscreen settles what the GPU allows)
+
 bool Init() {
     if (!Enabled()) return false;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1018,11 +1048,25 @@ bool Init() {
     // The console's backbuffer persists across a present, so ours does too, and
     // only the guest's clear clears it. DT_PLUME_PERSIST=0 goes back to
     // clearing at the top of every frame, which is the A/B for this.
+    // The player's render scale, unless a capture asks for its own.
+    double render_scale = std::atof(rex::cvar::Query<std::string>("render_scale").c_str());
+    if (!(render_scale >= 0.5 && render_scale <= 4.0)) render_scale = 1.0;
     if (const char* p = std::getenv("DT_CAPTURE_SCALE")) {
         g_rt_scale = std::clamp(uint32_t(std::atoi(p)), 1u, 8u);
+        render_scale = g_rt_scale;
     }
-    g_rt_w = 1280 * g_rt_scale;
-    g_rt_h = 720 * g_rt_scale;
+    g_rt_w = std::max(64u, uint32_t(std::lround(1280.0 * render_scale / 64.0)) * 64u);
+    g_rt_h = g_rt_w * 9u / 16u;
+    {
+        const std::string want = rex::cvar::Query<std::string>("msaa");
+        g_msaa = want == "4x" ? 4u : want == "2x" ? 2u : 1u;
+        if (const char* p = std::getenv("DT_MSAA")) g_msaa = uint32_t(std::atoi(p));
+        if (g_msaa != 2 && g_msaa != 4) g_msaa = 1;
+    }
+    if (g_rt_w != 1280u || g_msaa != 1) {
+        REXLOG_WARN("plume: picture -- drawn at {}x{} (render_scale {}), MSAA {}x", g_rt_w,
+                    g_rt_h, render_scale, g_msaa);
+    }
     if (const char* p = std::getenv("DT_CAPTURE_DIR"); p != nullptr && p[0] != '\0') {
         g_capture_dir = p;
         if (const char* v = std::getenv("DT_CAPTURE_FROM")) g_capture_next = std::atoi(v);
@@ -1031,7 +1075,7 @@ bool Init() {
         }
         if (const char* v = std::getenv("DT_CAPTURE_COUNT")) g_capture_count = std::atoi(v);
     }
-    if (g_rt_scale != 1 || g_capture_dir != nullptr) {
+    if (g_capture_dir != nullptr) {
         REXLOG_WARN("plume: capture -- frames drawn at {}x{} ({}x){}", g_rt_w, g_rt_h, g_rt_scale,
                     g_capture_dir != nullptr
                         ? fmt::format(", {} written to {} from frame {}, one every {}",
@@ -2467,6 +2511,9 @@ void WaitFence(const std::unique_ptr<plume::RenderCommandFence>& fence, bool& pe
 std::unique_ptr<plume::RenderCommandFence> g_upload_fence;
 std::unique_ptr<plume::RenderTexture> g_color_target;
 std::unique_ptr<plume::RenderTexture> g_depth_target;
+// With MSAA: the frame target averaged to one sample, which is what everything
+// that reads the frame reads (see g_msaa). Null without MSAA.
+std::unique_ptr<plume::RenderTexture> g_color_resolved;
 std::unique_ptr<plume::RenderFramebuffer> g_framebuffer;
 std::unique_ptr<plume::RenderBuffer> g_readback;
 
@@ -2511,6 +2558,7 @@ bool g_stereo_shown = false;                // dt_vision has a stereo frame up
 std::unique_ptr<plume::RenderCommandList> g_cmd_r, g_cmd_r_alt;
 std::unique_ptr<plume::RenderTexture> g_color_r;
 std::unique_ptr<plume::RenderTexture> g_depth_r;
+std::unique_ptr<plume::RenderTexture> g_color_resolved_r;   // as g_color_resolved
 std::unique_ptr<plume::RenderFramebuffer> g_framebuffer_r;
 std::unique_ptr<plume::RenderBuffer> g_readback_r;
 // The resolved scene, which the HUD pass draws back full screen: the right
@@ -2905,6 +2953,34 @@ std::unordered_map<uint32_t, uint32_t> g_resolve_written;
 //    an address; a bind is served from the mirror only while the mirror still
 //    holds that generation or the one after it.
 std::unique_ptr<plume::RenderTexture> g_resolve_mirror;
+
+// The frame as it can be read (sampled, copied): the target itself, or with
+// MSAA its resolved copy.
+plume::RenderTexture* FrameColor() {
+    return g_color_resolved != nullptr ? g_color_resolved.get() : g_color_target.get();
+}
+plume::RenderTexture* FrameColorRight() {
+    return g_color_resolved_r != nullptr ? g_color_resolved_r.get() : g_color_r.get();
+}
+
+// With MSAA, average `target` into `resolved` and leave it ready to copy from
+// (COPY_SOURCE); without, move `target` there, as the frame's readers expect.
+void ResolveFrame(plume::RenderCommandList* cmd, plume::RenderTexture* target,
+                  plume::RenderTexture* resolved) {
+    if (resolved == nullptr) {
+        const plume::RenderTextureBarrier to_copy(target, plume::RenderTextureLayout::COPY_SOURCE);
+        cmd->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, &to_copy, 1);
+        return;
+    }
+    const plume::RenderTextureBarrier to_resolve[] = {
+        plume::RenderTextureBarrier(target, plume::RenderTextureLayout::RESOLVE_SOURCE),
+        plume::RenderTextureBarrier(resolved, plume::RenderTextureLayout::RESOLVE_DEST),
+    };
+    cmd->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, to_resolve, 2);
+    cmd->resolveTexture(resolved, target);
+    const plume::RenderTextureBarrier to_copy(resolved, plume::RenderTextureLayout::COPY_SOURCE);
+    cmd->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, &to_copy, 1);
+}
 // Views of the mirror live as long as the heap slot that points at them.
 std::vector<std::unique_ptr<plume::RenderTextureView>> g_mirror_views;
 // Texture cache key (address + format + swizzle) -> heap slot showing the
@@ -3794,7 +3870,7 @@ bool BuildBlit() {
         return false;
     }
     g_blit_smp_set->setSampler(0, g_blit_sampler.get());
-    g_blit_tex_set->setTexture(0, g_color_target.get(), plume::RenderTextureLayout::SHADER_READ);
+    g_blit_tex_set->setTexture(0, FrameColor(), plume::RenderTextureLayout::SHADER_READ);
 
     plume::RenderGraphicsPipelineDesc pd;
     pd.pipelineLayout = g_blit_layout.get();
@@ -4285,7 +4361,7 @@ bool RecordPresentBlit(plume::RenderCommandList* cmd, plume::RenderTexture* back
 
     // From whatever it was in -- COLOR_WRITE after a draw, COPY_SOURCE after a
     // resolve closed the frame -- to something samplable.
-    const plume::RenderTextureBarrier to_read(g_color_target.get(),
+    const plume::RenderTextureBarrier to_read(FrameColor(),
                                               plume::RenderTextureLayout::SHADER_READ);
     cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_read, 1);
     const plume::RenderTextureBarrier to_draw(backbuffer,
@@ -4332,8 +4408,11 @@ bool RecordPresentBlit(plume::RenderCommandList* cmd, plume::RenderTexture* back
                                                  plume::RenderTextureLayout::PRESENT);
     cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_present, 1);
 
-    // Put the frame target back where its next user expects to find it.
-    const plume::RenderTextureBarrier restore(g_color_target.get(), restore_to);
+    // Put the frame target back where its next user expects to find it. The
+    // MSAA resolve copy is only ever read, so it goes back to COPY_SOURCE.
+    const plume::RenderTextureBarrier restore(
+        FrameColor(),
+        g_color_resolved != nullptr ? plume::RenderTextureLayout::COPY_SOURCE : restore_to);
     cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &restore, 1);
     return true;
 }
@@ -4365,16 +4444,37 @@ bool EnsureOffscreen() {
         return false;
     }
 
+    // MSAA: as many samples as asked for, if the GPU draws colour and depth
+    // with that many; otherwise the most it can below that.
+    if (g_msaa > 1) {
+        const plume::RenderSampleCounts can =
+            g_device->getSampleCountsSupported(kRenderTargetFormat) &
+            g_device->getSampleCountsSupported(kDepthTargetFormat);
+        const uint32_t asked = g_msaa;
+        while (g_msaa > 1 && (can & g_msaa) == 0) g_msaa /= 2;
+        if (g_msaa != asked) {
+            REXLOG_WARN("plume: MSAA {}x is not supported here; using {}x", asked, g_msaa);
+        }
+    }
+    const plume::RenderMultisampling samples(g_msaa);
     g_color_target = g_device->createTexture(
-        plume::RenderTextureDesc::ColorTarget(g_rt_w, g_rt_h, kRenderTargetFormat));
+        plume::RenderTextureDesc::ColorTarget(g_rt_w, g_rt_h, kRenderTargetFormat, samples));
     // The pixel shaders write SV_Depth, so the pipelines were compiled against a
     // depth target; the framebuffer must supply one or the draw is invalid.
     g_depth_target = g_device->createTexture(
-        plume::RenderTextureDesc::DepthTarget(g_rt_w, g_rt_h, kDepthTargetFormat));
+        plume::RenderTextureDesc::DepthTarget(g_rt_w, g_rt_h, kDepthTargetFormat, samples));
     if (g_color_target == nullptr || g_depth_target == nullptr) {
         REXLOG_WARN("plume: offscreen targets failed -- color={} depth={}",
                     g_color_target != nullptr, g_depth_target != nullptr);
         return false;
+    }
+    if (g_msaa > 1) {
+        g_color_resolved = g_device->createTexture(
+            plume::RenderTextureDesc::Texture2D(g_rt_w, g_rt_h, 1, kRenderTargetFormat));
+        if (g_color_resolved == nullptr) {
+            REXLOG_WARN("plume: MSAA resolve target failed");
+            return false;
+        }
     }
 
     // The resolve mirror: same size and same format as the frame target, so the
@@ -4609,12 +4709,17 @@ bool EnsureStereoTargets() {
     g_stereo_failed = true;   // until everything below exists
     g_cmd_r = g_queue->createCommandList();
     g_cmd_r_alt = g_queue->createCommandList();
+    const plume::RenderMultisampling samples(g_msaa);
     g_color_r = g_device->createTexture(
-        plume::RenderTextureDesc::ColorTarget(g_rt_w, g_rt_h, kRenderTargetFormat));
+        plume::RenderTextureDesc::ColorTarget(g_rt_w, g_rt_h, kRenderTargetFormat, samples));
     g_depth_r = g_device->createTexture(
-        plume::RenderTextureDesc::DepthTarget(g_rt_w, g_rt_h, kDepthTargetFormat));
+        plume::RenderTextureDesc::DepthTarget(g_rt_w, g_rt_h, kDepthTargetFormat, samples));
+    if (g_msaa > 1) {
+        g_color_resolved_r = g_device->createTexture(
+            plume::RenderTextureDesc::Texture2D(g_rt_w, g_rt_h, 1, kRenderTargetFormat));
+    }
     if (g_cmd_r == nullptr || g_cmd_r_alt == nullptr || g_color_r == nullptr ||
-        g_depth_r == nullptr) {
+        g_depth_r == nullptr || (g_msaa > 1 && g_color_resolved_r == nullptr)) {
         REXLOG_WARN("plume: stereo -- could not create the right eye's target; 3D is off");
         g_color_r.reset();
         return false;
@@ -5503,20 +5608,23 @@ void EndFrame(bool present) {
     // were recorded above, the copy that overwrites it is recorded here, and
     // the SHADER_READ -> COPY_DEST transition is the barrier between them.
     const bool refresh_mirror = g_capture_resolve && g_resolve_mirror != nullptr;
+    // The frame as it can be read: with MSAA, averaged into g_color_resolved.
+    ResolveFrame(g_cmd.get(), g_color_target.get(), g_color_resolved.get());
     std::vector<plume::RenderTextureBarrier> to_copy;
-    to_copy.emplace_back(g_color_target.get(), plume::RenderTextureLayout::COPY_SOURCE);
     if (backbuffer != nullptr) {
         to_copy.emplace_back(backbuffer, plume::RenderTextureLayout::COPY_DEST);
     }
     if (refresh_mirror) {
         to_copy.emplace_back(g_resolve_mirror.get(), plume::RenderTextureLayout::COPY_DEST);
     }
-    g_cmd->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, to_copy.data(),
-                    uint32_t(to_copy.size()));
+    if (!to_copy.empty()) {
+        g_cmd->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, to_copy.data(),
+                        uint32_t(to_copy.size()));
+    }
 
     if (refresh_mirror) {
         // Same dimensions, same format: no scale, no conversion, no shader.
-        g_cmd->copyTexture(g_resolve_mirror.get(), g_color_target.get());
+        g_cmd->copyTexture(g_resolve_mirror.get(), FrameColor());
         const plume::RenderTextureBarrier to_read(g_resolve_mirror.get(),
                                                   plume::RenderTextureLayout::SHADER_READ);
         g_cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_read, 1);
@@ -5532,7 +5640,7 @@ void EndFrame(bool present) {
         g_cmd->copyTextureRegion(
             plume::RenderTextureCopyLocation::PlacedFootprint(g_readback.get(), kRenderTargetFormat,
                                                               g_rt_w, g_rt_h, 1, g_rt_w),
-            plume::RenderTextureCopyLocation::Subresource(g_color_target.get()));
+            plume::RenderTextureCopyLocation::Subresource(FrameColor()));
     }
     g_cmd->end();
 
@@ -5540,15 +5648,12 @@ void EndFrame(bool present) {
     g_closed_stereo = g_frame_stereo;
     if (g_frame_stereo) {
         const bool mirror_r = refresh_mirror && g_resolve_mirror_r != nullptr;
-        std::vector<plume::RenderTextureBarrier> to_copy_r;
-        to_copy_r.emplace_back(g_color_r.get(), plume::RenderTextureLayout::COPY_SOURCE);
+        ResolveFrame(g_cmd_r.get(), g_color_r.get(), g_color_resolved_r.get());
         if (mirror_r) {
-            to_copy_r.emplace_back(g_resolve_mirror_r.get(), plume::RenderTextureLayout::COPY_DEST);
-        }
-        g_cmd_r->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, to_copy_r.data(),
-                          uint32_t(to_copy_r.size()));
-        if (mirror_r) {
-            g_cmd_r->copyTexture(g_resolve_mirror_r.get(), g_color_r.get());
+            const plume::RenderTextureBarrier to_dest(g_resolve_mirror_r.get(),
+                                                      plume::RenderTextureLayout::COPY_DEST);
+            g_cmd_r->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, &to_dest, 1);
+            g_cmd_r->copyTexture(g_resolve_mirror_r.get(), FrameColorRight());
             const plume::RenderTextureBarrier to_read(g_resolve_mirror_r.get(),
                                                       plume::RenderTextureLayout::SHADER_READ);
             g_cmd_r->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, &to_read, 1);
@@ -5558,7 +5663,7 @@ void EndFrame(bool present) {
                 plume::RenderTextureCopyLocation::PlacedFootprint(g_readback_r.get(),
                                                                   kRenderTargetFormat, g_rt_w,
                                                                   g_rt_h, 1, g_rt_w),
-                plume::RenderTextureCopyLocation::Subresource(g_color_r.get()));
+                plume::RenderTextureCopyLocation::Subresource(FrameColorRight()));
         }
         g_cmd_r->end();
         g_frame_stereo = false;
@@ -5679,13 +5784,13 @@ void EndFrame(bool present) {
         g_capture_next = g_frame_index + g_capture_every;
     }
     // Everything below reads a 1280 x 720 frame.
-    if (g_rt_scale != 1) {
+    if (g_rt_w != kFrameW) {
         g_frame_small.resize(size_t(kFrameW) * kFrameH * 4);
         for (uint32_t y = 0; y < kFrameH; ++y) {
             const uint32_t* src = reinterpret_cast<const uint32_t*>(pixels) +
-                                  size_t(y) * g_rt_scale * g_rt_w;
+                                  size_t(y * g_rt_h / kFrameH) * g_rt_w;
             uint32_t* dst = reinterpret_cast<uint32_t*>(g_frame_small.data()) + size_t(y) * kFrameW;
-            for (uint32_t x = 0; x < kFrameW; ++x) dst[x] = src[x * g_rt_scale];
+            for (uint32_t x = 0; x < kFrameW; ++x) dst[x] = src[x * g_rt_w / kFrameW];
         }
         pixels = g_frame_small.data();
     }
@@ -6175,6 +6280,7 @@ void BuildPipelinesLocked(const char* reason) {
         desc.renderTargetBlend[0] = BlendDescFromControl(c.blend, c.write_mask);
         desc.renderTargetCount = 1;
         desc.depthTargetFormat = kDepthTargetFormat;
+        desc.multisampling = plume::RenderMultisampling(g_msaa);
         ApplyDepthControl(desc, c.depth);
         // QUADLIST and TRIANGLEFAN both become an indexed TRIANGLE_LIST: neither
         // exists in D3D12/Vulkan, and both expand with a static index pattern
@@ -7202,8 +7308,8 @@ void StereoPresent() {
     }
     g_upload_cmd->begin();
     const plume::RenderTextureBarrier to_copy[] = {
-        plume::RenderTextureBarrier(g_color_target.get(), plume::RenderTextureLayout::COPY_SOURCE),
-        plume::RenderTextureBarrier(g_color_r.get(), plume::RenderTextureLayout::COPY_SOURCE),
+        plume::RenderTextureBarrier(FrameColor(), plume::RenderTextureLayout::COPY_SOURCE),
+        plume::RenderTextureBarrier(FrameColorRight(), plume::RenderTextureLayout::COPY_SOURCE),
     };
     g_upload_cmd->barriers(plume::RenderBarrierStage::COPY, nullptr, 0, to_copy, 2);
     const VkCommandBuffer cmd = static_cast<plume::VulkanCommandList*>(g_upload_cmd.get())->vk;
@@ -7235,8 +7341,8 @@ void StereoPresent() {
                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_stereo_image.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     };
-    copy_eye(g_color_target.get(), 0);
-    copy_eye(g_color_r.get(), g_rt_w);
+    copy_eye(FrameColor(), 0);
+    copy_eye(FrameColorRight(), g_rt_w);
     VkImageMemoryBarrier to_general = to_dst;
     to_general.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     to_general.dstAccessMask = 0;
@@ -7525,6 +7631,7 @@ void Shutdown() {
     g_framebuffer.reset();
     g_color_target.reset();
     g_depth_target.reset();
+    g_color_resolved.reset();
     // The overlay's device objects go with the device; the drawer pointer is
     // the SDK's object and merely dropped.
     g_imgui_drawer = nullptr;
