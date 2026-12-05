@@ -41,6 +41,7 @@
 // them without touching the driver, and a synthetic F4 key event walks the
 // same path a keyboard press would.
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_keycode.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
@@ -869,6 +870,16 @@ protected:
 
     void OnPreSetup(rex::RuntimeConfig& config) override {
         daytona_debug::SetStage(daytona_debug::AppStage::kPreSetup);
+
+#if DAYTONA_TOUCH_CONTROLS
+        // iPhone / iPad: landscape only, as Info.plist says. Without this hint
+        // SDL's view controller answers "every orientation" for a resizable
+        // window, and iPadOS 26 (which ignores UIRequiresFullScreen) asks the
+        // view controller: swiping up from the bottom then laid the game view
+        // out in portrait inside the still-landscape window, and it stayed
+        // there -- the picture squeezed into a 756 x 1158 view, black around it.
+        SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
 
         // The first point at which the log exists. See LoadDaytonaIni.
         if (g_ini_refresh_rate_ignored != 0.0) {
